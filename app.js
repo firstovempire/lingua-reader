@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VER = 47; // как в sw.js (lingua-vNN), видно в профиле
+const VER = 48; // как в sw.js (lingua-vNN), видно в профиле
 
 /* ================= утилиты ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1154,6 +1154,105 @@ function watchChapterEnd() {
   rendition.on('rendered', () => { pill.classList.remove('on'); setTimeout(chk, 300); });
 }
 $('#nextCh').onclick = () => { $('#nextCh').classList.remove('on'); next(); };
+
+/* ================= новые слова главы ================= */
+// В начале главы — плашка «Новые слова главы · N»: редкие для уровня читателя слова (chapwords.js),
+// перевод одним запросом, «Знаю» / «В словарь». Плашка показывается один раз на главу.
+// «Знаю» и показанные главы хранятся только на этом устройстве.
+let freqP = null, chw = null; // chw — слова текущей главы: { key, list, tr, err }
+const loadFreq = () => freqP || (freqP = fetch('catalog/freq.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).catch(e => { freqP = null; throw e; }));
+const CHW_MIN_WORDS = 150; // короче — титульные страницы, оглавление: слов не ищем
+const knownSet = () => new Set(LS.get('lr_known', []));
+function chwSkip() {
+  const st = window.LRWords.stem, s = knownSet();
+  words.forEach(w => { if (!/\s/.test(w.w || '')) s.add(st(String(w.w).toLowerCase())); });
+  return s;
+}
+function hideChw() { $('#chWords').classList.remove('on'); }
+async function checkChapterWords(loc) {
+  const pill = $('#chWords');
+  if (!loc || !loc.start || S.chw === false || !curBook || !window.LRWords || !LS.get('lr_tried', false)) { hideChw(); return; }
+  const key = curBook.id + '|' + hrefBase(loc.start.href);
+  const atStart = (loc.start.displayed || {}).page <= 1;
+  if (chw && chw.key === key) { if (!atStart) hideChw(); return; } // та же глава: плашка уходит, когда читатель листает дальше
+  hideChw();
+  const shown = LS.get('lr_chw', {}); if (!atStart || shown[key]) return;
+  const bk = book, idx = loc.start.index;
+  let text = '';
+  try { const c = rendition.getContents().find(x => x.sectionIndex === idx) || rendition.getContents()[0]; text = c ? c.document.body.innerText || c.document.body.textContent : ''; } catch (e) {}
+  if (window.LRWords.tokens(text).length < CHW_MIN_WORDS) return;
+  let freq; try { freq = await loadFreq(); } catch (e) { return; }
+  if (book !== bk || !lastLoc || hrefBase(lastLoc.start.href) !== hrefBase(loc.start.href)) return;
+  const list = window.LRWords.pick(text, freq, { level: S.level || 'B1', skip: chwSkip() });
+  chw = { key, list, tr: null, err: null };
+  if (!list.length) return;
+  shown[key] = Date.now(); const ks = Object.keys(shown); if (ks.length > 500) ks.sort((a, b) => shown[a] - shown[b]).slice(0, ks.length - 500).forEach(k => delete shown[k]);
+  LS.set('lr_chw', shown);
+  pill.textContent = 'Новые слова главы · ' + list.length; pill.classList.add('on');
+}
+$('#chWords').onclick = () => { hideChw(); openChapterWords(); };
+function chwPrompt(list) {
+  return `You help a Russian speaker (English level ${S.level || 'B1'}) learn words before reading a chapter of an English book.
+For each word give the Russian translation that fits its sentence (1–3 words, no explanations) and the IPA transcription of the dictionary form.
+Return JSON only: {"words":[{"w":"<word exactly as given>","tr":"<Russian>","tc":"<IPA>"}]} in the same order.
+Words:
+${list.map((x, i) => (i + 1) + '. ' + x.w + ' — sentence: ' + (x.s || '')).join('\n')}`;
+}
+async function loadChwTr() {
+  const cur = chw; if (!cur || cur.tr || cur.loading) return;
+  const cache = LS.get('lr_chwtr', {});
+  if (cache[cur.key]) { cur.tr = cache[cur.key]; return; }
+  cur.loading = true; cur.err = null;
+  try {
+    const r = await gemini(chwPrompt(cur.list), null, null, null, 30000);
+    const arr = Array.isArray(r && r.words) ? r.words : [];
+    const map = {}; arr.forEach(x => { if (x && x.w && x.tr) map[String(x.w).toLowerCase()] = { tr: String(x.tr), tc: String(x.tc || '').replace(/^[/[]+|[/\]]+$/g, '') }; });
+    if (!Object.keys(map).length) throw new Error('Пустой ответ. Попробуйте ещё раз.');
+    cur.tr = map; cache[cur.key] = map;
+    const ks = Object.keys(cache); if (ks.length > 200) ks.slice(0, ks.length - 200).forEach(k => delete cache[k]);
+    LS.set('lr_chwtr', cache);
+  } catch (e) { cur.err = e; if (!e.code && !e.needKey) logErr('chapwords', e); }
+  finally { cur.loading = false; }
+}
+async function openChapterWords() {
+  if (!chw) return;
+  renderChapterWords();
+  if (!chw.tr) { await loadChwTr(); if ($('#modal').classList.contains('open') && $('#modalBody .cw')) renderChapterWords(); }
+}
+function addChwWord(x, t) {
+  if (words.some(w => (w.w || '').toLowerCase() === x.w.toLowerCase() && w.bookId === curBook.id)) return;
+  words.unshift({ id: 'w' + uid(), bookId: curBook.id, cfi: '', w: x.w, tr: t.tr, pos: '', tc: t.tc || '', base: '', exp: '', ex: [], s: x.s, st: '', chapter: curChapter, t: Date.now(), box: 0, due: Date.now() });
+}
+function renderChapterWords() {
+  const cur = chw; if (!cur) return;
+  const inDict = x => words.some(w => (w.w || '').toLowerCase() === x.w.toLowerCase() && w.bookId === (curBook && curBook.id));
+  const known = knownSet();
+  const left = cur.list.filter(x => !known.has(x.stem) && !inDict(x));
+  const after = () => { saveWords(); updBadge(); try { rendition.getContents().forEach(c => underlineSaved(c)); } catch (e) {} renderChapterWords(); };
+  const rows = cur.list.map(x => {
+    const t = cur.tr && cur.tr[x.w.toLowerCase()];
+    const isKnown = known.has(x.stem), saved = inDict(x);
+    return h('li', { class: 'cw-it' + (isKnown ? ' done' : '') },
+      h('div', { class: 'cw-tx' },
+        h('div', { class: 'cw-w' }, h('b', { lang: 'en', text: x.w }), t && t.tc ? h('span', { class: 'muted', text: t.tc }) : null),
+        h('div', { class: 'cw-tr' }, t ? t.tr : cur.loading ? h('span', { class: 'muted' }, h('span', { class: 'spin' }), '  Перевожу…') : cur.err ? '—' : ''),
+        x.s ? h('div', { class: 'cw-s', lang: 'en' }, markSentence(x.s, x.w, false)) : null),
+      h('div', { class: 'cw-acts' },
+        isKnown ? h('span', { class: 'cw-st', text: 'Знаю' }) : saved ? h('span', { class: 'cw-st ok' }, ico('check', 16), 'В словаре') : [
+          h('button', { class: 'btn', onclick: () => { const k = LS.get('lr_known', []); k.push(x.stem); LS.set('lr_known', k); renderChapterWords(); } }, 'Знаю'),
+          h('button', { class: 'btn dark', disabled: !t, onclick: () => { if (!t) return; addChwWord(x, t); after(); } }, 'В словарь')]));
+  });
+  const kids = [
+    h('div', { class: 'cw' },
+      h('h3', { style: 'margin:0;font-family:var(--serif);font-size:21px', text: 'Новые слова главы' }),
+      h('p', { class: 'muted', style: 'margin:-6px 0 0;font-size:14px', text: (curChapter ? curChapter + ' · ' : '') + 'редкие для уровня ' + (S.level || 'B1') + '. Добавьте незнакомые в словарь — они придут в повторение.' }),
+      cur.err ? h('div', { class: 'err' }, 'Не удалось перевести: ' + cur.err.message, ' ', h('button', { class: 'btn', style: 'margin-top:8px', onclick: async () => { cur.err = null; renderChapterWords(); await loadChwTr(); renderChapterWords(); } }, 'Повторить')) : null,
+      h('ul', { class: 'cw-list' }, rows),
+      h('div', { class: 'cw-foot' },
+        left.length && cur.tr ? h('button', { class: 'btn primary', onclick: () => { left.forEach(x => { const t = cur.tr[x.w.toLowerCase()]; if (t) addChwWord(x, t); }); after(); toast('Добавлено в словарь'); } }, 'Добавить все · ' + left.length) : null,
+        h('button', { class: 'btn', onclick: closeModal }, 'Читать')))];
+  if ($('#modal').classList.contains('open') && $('#modalBody .cw')) $('#modalBody').replaceChildren(...kids); else openModal(kids, { tall: true });
+}
 function flatToc(items, d = 0, out = []) { (items || []).forEach(it => { out.push({ href: it.href, label: norm(it.label), depth: d }); flatToc(it.subitems, d + 1, out); }); return out; }
 const hrefBase = s => String(s || '').split('#')[0].replace(/^\.?\//, '');
 function chapterFor(loc) {
@@ -1208,6 +1307,7 @@ const userMoved = () => { if (hold && !hold.err) hold = null; };
 function onRelocated(loc) {
   lastLoc = loc; savePos(loc);
   try { act(); if (isBubble()) closeBubble(); markChapter(loc); if (curBook && !hold) curBook.chapter = curChapter; updProgress(loc); updMarkBtn(); } catch (e) { console.warn('relocated', e); }
+  checkChapterWords(loc).catch(e => console.warn('chapwords', e));
 }
 function applyReader() {
   applyTheme();
@@ -1705,6 +1805,7 @@ function renderAa() {
     h('div', { class: 'aa-row' }, h('span', null, 'Чтение'), seg([['paged', 'Страницы'], ['scroll', 'Прокрутка']], S.flow || 'paged', v => { if ((S.flow || 'paged') === v) return; S.flow = v; saveS(); closeModal(); if (curBook) openBook(curBook, lastLoc && lastLoc.start && lastLoc.start.cfi); }, 'Режим чтения')),
     h('div', { class: 'aa-row' }, h('span', null, 'Интервал'), seg([['s', 'Плотно'], ['m', 'Обычно'], ['l', 'Свободно']], S.lh, v => { S.lh = v; upd(); }, 'Интервал')),
     h('div', { class: 'aa-row' }, h('span', null, 'Поля'), seg([['s', 'Узкие'], ['m', 'Средние'], ['l', 'Широкие']], S.margin, v => { S.margin = v; upd(); }, 'Поля')),
+    h('div', { class: 'aa-row' }, h('span', null, 'Слова главы'), seg([['on', 'Показывать'], ['off', 'Нет']], S.chw === false ? 'off' : 'on', v => { S.chw = v === 'on'; if (!S.chw) hideChw(); upd(); }, 'Новые слова главы')),
     h('div', { class: 'aa-row' }, h('span', null, 'Словарь'), seg([['on', 'Подчёркивать'], ['off', 'Нет']], S.ul === false ? 'off' : 'on', v => { S.ul = v === 'on'; upd(); }, 'Слова из словаря')),
     S.ul === false ? null : h('p', { class: 'aa-legend' }, h('i', { class: 'lg-saved' }), 'учу', h('i', { class: 'lg-due' }), 'пора повторить', h('i', { class: 'lg-known' }), 'выучено'),
     h('div', { class: 'aa-row' }, h('span', null, 'Тема'), h('div', { class: 'themes', role: 'radiogroup', 'aria-label': 'Тема' }, Object.entries(T).map(([k, [t, bg, fg]]) => h('button', { role: 'radio', 'aria-checked': String(S.theme === k), style: `background:${bg};color:${fg}`, onclick: () => { S.theme = k; S.dayTheme = ''; upd(); } }, t))))

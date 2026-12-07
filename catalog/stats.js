@@ -1,17 +1,13 @@
 // Статистика книг каталога: какая доля текста — частые слова и сколько в книге редких слов.
 // Частые слова считаются по самому каталогу: слово частое, если встречается во многих книгах.
-// Запуск: node catalog/stats.js — дописывает поля common (% текста) и rare (редких слов) в catalog.json.
+// Запуск: node catalog/stats.js — дописывает поля common (% текста) и rare (редких слов) в catalog.json
+// и сохраняет catalog/freq.json — частые слова для «Новых слов главы» на сайте.
 const fs = require('fs'), path = require('path');
 const JSZip = require('../lib/jszip.min.js');
 const DIR = __dirname, TOP = 2000;
 const list = JSON.parse(fs.readFileSync(path.join(DIR, 'catalog.json'), 'utf8'));
-// грубая основа слова: walked, walking, walks → walk; stories → story
-const stem = w => {
-  const k = w.replace(/'s$/, ''); if (k.length < 5) return k;
-  if (/[^aeiou]ies$/.test(k)) return k.slice(0, -3) + 'y';
-  const m = /^(.+?)(ing|ed|es|s)$/.exec(k); // основа не короче 4 букв: thing, speed, need остаются как есть
-  return m && m[1].length >= 4 && !/ss$/.test(k) && !/eed$/.test(k) ? m[1] : k;
-};
+const { stem } = require('../chapwords.js'); // та же основа слова, что на сайте (слова главы)
+const FREQ = 8000; // сколько частых слов сохранить для «Новых слов главы»: хватает до уровня C1
 const SKIP = /(toc|nav|titlepage|imprint|colophon|uncopyright|halftitle|loi|endnotes|copyright|dedication)\.x?html$/i;
 
 async function bookTokens(file) {
@@ -34,7 +30,10 @@ async function bookTokens(file) {
   // частые: в скольких книгах встречается, при равенстве — сколько раз всего
   const df = new Map();
   for (const t of Object.values(books)) for (const k of new Set(t.map(w => w.toLowerCase()).filter(k => !proper(k)).map(stem))) df.set(k, (df.get(k) || 0) + 1);
-  const common = new Set([...df.keys()].sort((a, b) => df.get(b) - df.get(a) || (all.get(b) || 0) - (all.get(a) || 0)).slice(0, TOP));
+  const ranked = [...df.keys()].sort((a, b) => df.get(b) - df.get(a) || (all.get(b) || 0) - (all.get(a) || 0) || (a < b ? -1 : 1));
+  const common = new Set(ranked.slice(0, TOP));
+  // список частых слов для сайта: основы по убыванию употребительности
+  fs.writeFileSync(path.join(DIR, 'freq.json'), JSON.stringify(ranked.slice(0, FREQ)) + '\n');
   for (const b of list) {
     let n = 0, c = 0; const rare = new Set();
     for (const w of books[b.id]) { const k = w.toLowerCase(); if (proper(k)) continue; n++; const st = stem(k); if (common.has(st)) c++; else rare.add(st); }
