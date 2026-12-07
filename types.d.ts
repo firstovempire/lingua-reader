@@ -8,7 +8,8 @@ interface Window {
   __rz: any; // таймер пересчёта раскладки книги
   __lr: any; // отладка в консоли
   LRWords: any; // chapwords.js: новые слова главы
-  LRPdf: any; // pdf2epub.js: переделка PDF в EPUB
+  LRPdf: any;
+  Tesseract: any; // lib/ocr/tesseract.min.js: распознавание сканов // pdf2epub.js: переделка PDF в EPUB
 }
 
 // дополнительные поля ошибок, которые сайт передаёт между функциями

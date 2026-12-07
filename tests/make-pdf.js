@@ -10,8 +10,8 @@ function makePdf(pages, { title } = {}) {
     const W = p.w || 595, H = p.h || 842;
     const res = [], ops = [];
     (p.images || []).forEach((im, i) => {
-      const iw = im.iw || 40, ih = im.ih || 30, px = Buffer.alloc(iw * ih * 3);
-      for (let y = 0; y < ih; y++) for (let x = 0; x < iw; x++) { const o = (y * iw + x) * 3; px[o] = (x * 255 / iw) | 0; px[o + 1] = (y * 255 / ih) | 0; px[o + 2] = 128; }
+      const iw = im.iw || 40, ih = im.ih || 30, px = im.px || Buffer.alloc(iw * ih * 3); // im.px — свои пиксели RGB (скан с текстом)
+      if (!im.px) for (let y = 0; y < ih; y++) for (let x = 0; x < iw; x++) { const o = (y * iw + x) * 3; px[o] = (x * 255 / iw) | 0; px[o + 1] = (y * 255 / ih) | 0; px[o + 2] = 128; }
       const id = add(Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${px.length} >>\nstream\n`, 'latin1'), px, Buffer.from('\nendstream', 'latin1')]));
       res.push(`/Im${i} ${id} 0 R`);
       ops.push(`q ${im.w} 0 0 ${im.h} ${im.x} ${H - im.y - im.h} cm /Im${i} Do Q`);

@@ -240,3 +240,53 @@ test('реплика в прямых кавычках в конце страни
   const mid = P.layoutToBlocks([page([L(700, "He said to the dancers'", { x2: 520 })]), page([L(80, 'Mothers that it was late.')])]);
   assert.equal(mid.length, 1, 'кавычка без точки перед ней — не конец предложения');
 });
+
+// Распознанный скан: блоки tesseract.js (координаты в пикселях картинки страницы) → строки и абзацы
+const SC = 2; // картинка страницы в 2 раза крупнее страницы PDF
+function ocrLine(text, x, y, hgt = 24, conf = 90, over = {}) {
+  let cx = x; const words = text.split(' ').map(t => { const w = { text: t, confidence: conf, bbox: { x0: cx, y0: y - hgt, x1: cx + t.length * 12, y1: y } }; cx += t.length * 12 + 12; return Object.assign(w, over[t] || {}); });
+  return { text, confidence: conf, words, bbox: { x0: x, y0: y - hgt, x1: cx - 12, y1: y + 6 }, baseline: { x0: x, y0: y, x1: cx, y1: y }, rowAttributes: { rowHeight: hgt + 6, descenders: 6, ascenders: 6 } };
+}
+const ocrPage = (...lines) => [{ paragraphs: [{ lines }] }];
+
+test('скан: распознанные слова становятся строками страницы в её координатах', () => {
+  const items = P.ocrItems(ocrPage(ocrLine('It was a dark night.', 200, 300), ocrLine('The wind blew.', 200, 340)), SC, 842);
+  const lines = P.itemsToLines(items, 842);
+  assert.deepEqual(lines.map(l => l.text), ['It was a dark night.', 'The wind blew.']);
+  assert.equal(lines[0].x, 100);
+  assert.equal(lines[0].y, 150); // базовая линия 300 px → 150 пт от верха
+  assert.equal(lines[0].size, 12); // высота строки без выносных: 24 px → 12 пт
+});
+
+test('скан: неуверенные строки и строки из мусора отбрасываются, знаки без букв внутри строки — тоже', () => {
+  const items = P.ocrItems(ocrPage(
+    ocrLine('Real text here.', 200, 300),
+    ocrLine('ii ll oo', 200, 340, 24, 30), // пятна: низкая уверенность
+    ocrLine('|| ~~ ## a', 200, 380), // рамка картинки: больше значков, чем букв
+    ocrLine('She said — yes.', 200, 420)), SC, 842);
+  assert.deepEqual(P.itemsToLines(items, 842).map(l => l.text), ['Real text here.', 'She said yes.']);
+});
+
+test('скан: заголовок крупнее текста и становится главой; перенос слова склеивается', () => {
+  const page = { h: 842, images: [], lines: P.itemsToLines(P.ocrItems(ocrPage(
+    ocrLine('Chapter One', 300, 200, 48),
+    ocrLine('The old house stood on the hill, and every-', 200, 300),
+    ocrLine('body in the town knew its story very well.', 200, 340),
+    ocrLine('Nobody went there after dark, not even the', 200, 380),
+    ocrLine('bravest boys of the village school.', 200, 420)), SC, 842), 842) };
+  const ch = P.blocksToChapters(P.layoutToBlocks([page]));
+  assert.equal(ch.length, 1);
+  assert.equal(ch[0].title, 'Chapter One');
+  const text = ch[0].blocks.map(b => b.text).join(' ');
+  assert.match(text, /everybody in the town/);
+  assert.match(text, /not even the bravest boys/);
+});
+
+test('скан: пустая страница и неполные данные не ломают сборку', () => {
+  assert.deepEqual(P.ocrItems(null, SC, 842), []);
+  assert.deepEqual(P.ocrItems([{ paragraphs: [{ lines: [{ confidence: 90, words: [] }] }] }, {}], SC, 842), []);
+  const noRow = ocrLine('Plain words.', 200, 300); delete noRow.rowAttributes; delete noRow.baseline;
+  const [l] = P.itemsToLines(P.ocrItems(ocrPage(noRow), SC, 842), 842);
+  assert.equal(l.text, 'Plain words.');
+  assert.equal(l.y, 153); // без базовой линии — низ рамки строки
+});

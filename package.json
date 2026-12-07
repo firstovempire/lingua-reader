@@ -6,7 +6,8 @@
     "check": "node tests/check.js",
     "types": "tsc -p .",
     "unit": "node --test \"tests/*.test.js\"",
-    "test": "node tests/check.js && node --test \"tests/*.test.js\" && tsc -p . && playwright test"
+    "test": "node tests/check.js && node --test \"tests/*.test.js\" && tsc -p . && playwright test",
+    "test:slow": "playwright test --grep @slow"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.0",

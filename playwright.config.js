@@ -4,6 +4,8 @@ const { defineConfig } = require('@playwright/test');
 module.exports = defineConfig({
   testDir: 'tests',
   testMatch: /.*\.spec\.js/,
+  // @slow — тесты с настоящими тяжёлыми программами (распознавание скана): только npm run test:slow, перед выкладкой
+  grepInvert: process.argv.some(a => /@slow/.test(a)) ? undefined : /@slow/,
   timeout: 60_000,
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',

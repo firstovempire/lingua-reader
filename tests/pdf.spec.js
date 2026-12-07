@@ -3,7 +3,35 @@ const { test, expect } = require('@playwright/test');
 const { FakeDB, attach } = require('./fake-supabase');
 const { sampleBook, sampleScan, sampleSpread } = require('./make-pdf');
 
-async function phone(browser, size = { width: 375, height: 553 }) {
+// Подменённое распознавание (настоящее — в tests/ocr.spec.js, @slow): страница n → готовые блоки tesseract.js.
+// window.__ocr — что запросил сайт; __ocrDelay / __ocrFail задаёт тест.
+function fakeTesseract() {
+  const line = (text, y, hgt = 60) => {
+    let cx = 300; const words = text.split(' ').map(t => { const w = { text: t, confidence: 92, bbox: { x0: cx, y0: y - hgt, x1: cx + t.length * 30, y1: y } }; cx += t.length * 30 + 30; return w; });
+    return { text, confidence: 92, words, bbox: { x0: 300, y0: y - hgt, x1: cx, y1: y + 15 }, baseline: { x0: 300, y0: y, x1: cx, y1: y }, rowAttributes: { rowHeight: hgt + 15, descenders: 15 } };
+  };
+  const PAGES = [
+    [line('Chapter One', 500, 120), line('The lighthouse keeper climbed the stairs', 800), line('every evening before the storm came in.', 900), line('He liked the quiet hour at the top.', 1000)],
+    [line('The sea was calm and grey that night,', 500), line('and the lamp burned until the morning.', 600)],
+  ];
+  window.__ocr = { calls: 0, terminated: false };
+  window.Tesseract = { createWorker: async (lang, oem, opts) => {
+    Object.assign(window.__ocr, { lang, oem, opts: { workerPath: opts.workerPath, corePath: opts.corePath, langPath: opts.langPath } });
+    return {
+      recognize: async (img, o, out) => {
+        const n = window.__ocr.calls++; window.__ocr.out = out;
+        if (window.__ocrDelay) await new Promise(r => setTimeout(r, window.__ocrDelay));
+        if (window.__ocrFail) throw new Error('ocr failed');
+        return { data: { blocks: [{ paragraphs: [{ lines: PAGES[n % PAGES.length] }] }] } };
+      },
+      terminate: async () => { window.__ocr.terminated = true; },
+    };
+  } };
+}
+const SCAN = { name: 'Ann_Smith_-_The_Lighthouse_Keeper.pdf', mimeType: 'application/pdf' };
+const libBooks = page => page.evaluate(() => JSON.parse(localStorage.getItem('lr_books') || '[]'));
+
+async function phone(browser, size = { width: 375, height: 553 }, { ocr = false } = {}) {
   const db = new FakeDB();
   const context = await browser.newContext({ viewport: size, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
   await context.route(/fonts\.(googleapis|gstatic)\.com/, r => r.abort());
@@ -11,6 +39,7 @@ async function phone(browser, size = { width: 375, height: 553 }) {
   const uploads = [];
   await context.route(/\/storage\/v1\//, r => { uploads.push(r.request().url()); return r.fulfill({ status: 200, contentType: 'application/json', body: '{"Key":"x"}', headers: { 'access-control-allow-origin': '*' } }); });
   await context.addInitScript(() => { if (localStorage.getItem('__seeded')) return; localStorage.setItem('__seeded', '1'); localStorage.setItem('lr_s', JSON.stringify({ level: 'B1' })); localStorage.setItem('lr_books', '[]'); });
+  if (ocr) await context.addInitScript(fakeTesseract);
   const page = await context.newPage();
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   return { page, errors, uploads };
@@ -95,12 +124,90 @@ test('PDF через кнопку «EPUB / PDF»: книга в библиоте
   expect(errors).toEqual([]);
 });
 
-test('скан без текста: понятное сообщение, книга не добавляется', async ({ browser }) => {
-  const { page, errors } = await phone(browser);
+test('скан без текста, распознавать не стали: понятное сообщение, книга не добавляется', async ({ browser }) => {
+  const { page, errors } = await phone(browser, undefined, { ocr: true });
   await page.goto('/');
   await page.locator('#fileIn').setInputFiles({ name: 'scan.pdf', mimeType: 'application/pdf', buffer: sampleScan() });
+  await expect(page.locator('#modalBody')).toContainText('Это скан страниц', { timeout: 30000 });
+  await page.getByRole('button', { name: 'Не надо' }).click();
   await expect(page.locator('#toast')).toContainText('похоже, это скан', { timeout: 30000 });
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('lr_books') || '[]'))).toEqual([]);
+  expect(await libBooks(page)).toEqual([]);
+  expect(await page.evaluate(() => window.__ocr.calls)).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test('скан: распознаётся на устройстве — вопрос, полоса прогресса, готовая книга с главой и текстом', async ({ browser }) => {
+  const { page, errors, uploads } = await phone(browser, undefined, { ocr: true });
+  await page.goto('/');
+  await page.evaluate(() => { window.__ocrDelay = 400; });
+  await page.locator('#fileIn').setInputFiles(Object.assign({ buffer: sampleScan() }, SCAN));
+  await expect(page.locator('#modalBody')).toContainText('2 стр., около 1 мин', { timeout: 30000 });
+  await page.getByRole('button', { name: 'Распознать' }).click();
+  await expect(page.locator('#modalBody')).toContainText(/Распознаю страницу [12] из 2/);
+  await expect(page.locator('#toast')).toContainText('Добавлено: The Lighthouse Keeper', { timeout: 30000 });
+  await expect(page.locator('#modal')).not.toHaveClass(/open/);
+  const o = await page.evaluate(() => window.__ocr);
+  expect(o.calls).toBe(2);
+  expect(o.terminated, 'распознавание освобождает память после книги').toBe(true);
+  expect([o.lang, o.oem]).toEqual(['eng', 1]);
+  for (const p of Object.values(o.opts)) expect(p, 'файлы распознавания — со своего сайта').toMatch(/^http:\/\/localhost:8765\/lib\/ocr\/?/);
+  expect(o.out).toMatchObject({ blocks: true });
+  const books = await libBooks(page);
+  expect(books.map(b => [b.title, b.author])).toEqual([['The Lighthouse Keeper', 'Ann Smith']]);
+  expect(uploads.some(u => /\.epub/.test(u))).toBe(true);
+  await page.getByText('The Lighthouse Keeper').first().click();
+  await expect(page.locator('#loading')).toBeHidden({ timeout: 30000 });
+  const body = page.frameLocator('#viewer iframe').first().locator('body');
+  await expect(body).toContainText('The lighthouse keeper climbed the stairs every evening before the storm came in.', { timeout: 15000 });
+  await expect(body.locator('h1, h2').first()).toContainText('Chapter One');
+  expect(errors).toEqual([]);
+});
+
+test('скан: «Отмена» во время распознавания — книга не добавляется, распознавание остановлено', async ({ browser }) => {
+  const { page, errors } = await phone(browser, undefined, { ocr: true });
+  await page.goto('/');
+  await page.evaluate(() => { window.__ocrDelay = 60000; });
+  await page.locator('#fileIn').setInputFiles(Object.assign({ buffer: sampleScan() }, SCAN));
+  await page.getByRole('button', { name: 'Распознать' }).click({ timeout: 30000 });
+  await expect(page.locator('#modalBody')).toContainText('Распознаю страницу 1 из 2');
+  await page.getByRole('button', { name: 'Отмена' }).click();
+  await expect(page.locator('#toast')).toContainText('Распознавание отменено');
+  await expect(page.locator('#modal')).not.toHaveClass(/open/);
+  expect(await page.evaluate(() => window.__ocr.terminated)).toBe(true);
+  expect(await libBooks(page)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('скан: ошибка распознавания — понятное сообщение, шторка закрыта, книга не добавляется', async ({ browser }) => {
+  const { page, errors } = await phone(browser, undefined, { ocr: true });
+  await page.goto('/');
+  await page.evaluate(() => { window.__ocrFail = true; });
+  await page.locator('#fileIn').setInputFiles(Object.assign({ buffer: sampleScan() }, SCAN));
+  await page.getByRole('button', { name: 'Распознать' }).click({ timeout: 30000 });
+  await expect(page.locator('#toast')).toContainText('Не удалось прочитать файл: ocr failed', { timeout: 15000 });
+  await expect(page.locator('#modal')).not.toHaveClass(/open/);
+  expect(await page.evaluate(() => window.__ocr.terminated)).toBe(true);
+  expect(await libBooks(page)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+for (const size of [{ width: 375, height: 553 }, { width: 390, height: 664 }, { width: 430, height: 740 }]) test('скан: вёрстка вопроса и прогресса ' + size.width + '×' + size.height, async ({ browser }, info) => {
+  const { page, errors } = await phone(browser, size, { ocr: true });
+  await page.goto('/');
+  await page.evaluate(() => { window.__ocrDelay = 60000; });
+  await page.locator('#fileIn').setInputFiles(Object.assign({ buffer: sampleScan() }, SCAN));
+  const yes = page.getByRole('button', { name: 'Распознать' }), no = page.getByRole('button', { name: 'Не надо' });
+  await expect(no).toBeVisible({ timeout: 30000 });
+  await expect.poll(async () => { const b = await no.boundingBox(); return b.y + b.height; }, { message: 'обе кнопки на экране' }).toBeLessThanOrEqual(size.height);
+  await page.waitForTimeout(300);
+  await info.attach('вопрос ' + size.width, { body: await page.screenshot(), contentType: 'image/png' });
+  await yes.click();
+  const cancel = page.getByRole('button', { name: 'Отмена' });
+  await expect(page.locator('#modalBody')).toContainText('Распознаю страницу 1 из 2');
+  await expect.poll(async () => { const b = await cancel.boundingBox(); return b.y + b.height; }, { message: '«Отмена» на экране' }).toBeLessThanOrEqual(size.height);
+  await page.waitForTimeout(300);
+  await info.attach('прогресс ' + size.width, { body: await page.screenshot(), contentType: 'image/png' });
+  await cancel.click();
   expect(errors).toEqual([]);
 });
 

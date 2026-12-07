@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VER = 49; // как в sw.js (lingua-vNN), видно в профиле
+const VER = 50; // как в sw.js (lingua-vNN), видно в профиле
 
 /* ================= утилиты ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -70,6 +70,57 @@ let pdfP = null;
 const loadPdf = () => window.LRPdf ? Promise.resolve() : pdfP || (pdfP = (async () => {
   try { await loadEpub(); await addScript('lib/pdf.min.js'); await addScript('pdf2epub.js'); } catch (e) { pdfP = null; throw e; }
 })());
+// Распознавание сканов (tesseract.js в lib/ocr/: ~4 МБ ядро + 3 МБ английский словарь, словарь потом хранится
+// в IndexedDB) — грузится, только если человек согласился распознать скан
+let ocrP = null;
+const loadOcr = () => window.Tesseract ? Promise.resolve() : ocrP || (ocrP = addScript('lib/ocr/tesseract.min.js').catch(e => { ocrP = null; throw e; }));
+const OCR_SEC = 2.5; // секунд на страницу на телефоне — для оценки времени
+// скан без текста: спросить и вернуть распознавание для LRPdf.convert, или null
+function askOcr(pages) {
+  return new Promise(done => {
+    let decided = false;
+    const no = () => { if (decided) return; decided = true; closeModal(); done(null); };
+    const min = Math.max(1, Math.round(pages * OCR_SEC / 60));
+    $('#toast').style.display = 'none';
+    openModal([h('div', { class: 'ocr' },
+      h('h3', { class: 'ocr-h', text: 'Это скан страниц' }),
+      h('p', null, 'В этом PDF нет текста, только картинки страниц. Сайт может распознать текст прямо на телефоне: ' + pages + ' стр., около ' + min + ' мин. Картинки со страниц в книгу не попадут.'),
+      h('p', { class: 'muted', text: 'В первый раз загрузится распознавание — около 7 МБ.' }),
+      h('button', { class: 'btn primary', onclick: () => { decided = true; done(ocrRunner(pages)); } }, 'Распознать'),
+      h('button', { class: 'btn', onclick: no }, 'Не надо'))], { onClose: no });
+  });
+}
+function ocrRunner(pages) {
+  let worker = null, over = false, n = 0, stop = () => {};
+  const stopped = new Promise((_, no) => { stop = () => no(Object.assign(new Error('Распознавание отменено.'), { code: 'pdf_user' })); }); stopped.catch(() => {});
+  const end = () => { over = true; if (worker) worker.terminate().catch(() => {}); };
+  const cancel = () => { if (over) return; end(); stop(); closeModal(); };
+  const bar = h('i', { style: 'width:0%' }), label = h('div', { class: 'ocr-st', text: 'Загружаю распознавание…' });
+  const set = (t, f) => { label.textContent = t; bar.style.width = Math.round(Math.min(1, f) * 100) + '%'; };
+  openModal([h('div', { class: 'ocr' },
+    h('h3', { class: 'ocr-h', text: 'Распознаю скан' }), label,
+    h('div', { class: 'bar', style: 'height:6px' }, bar),
+    h('p', { class: 'muted', text: 'Не закрывайте сайт и не блокируйте телефон, пока идёт распознавание.' }),
+    h('button', { class: 'btn', onclick: cancel }, 'Отмена'))], { onClose: cancel });
+  const abs = p => new URL(p, location.href).href;
+  const ready = (async () => {
+    await loadOcr();
+    const w = await window.Tesseract.createWorker('eng', 1, { workerPath: abs('lib/ocr/worker.min.js'), corePath: abs('lib/ocr/'), langPath: abs('lib/ocr'),
+      logger: m => { if (!n && m && /^loading/.test(m.status || '')) set('Загружаю распознавание… ' + Math.round((m.progress || 0) * 100) + '%', (m.progress || 0) * 0.05); } });
+    if (over) { w.terminate().catch(() => {}); return w; }
+    return (worker = w);
+  })();
+  ready.catch(() => {});
+  return {
+    async recognize(canvas) {
+      const w = await Promise.race([ready, stopped]);
+      n++; set('Распознаю страницу ' + n + ' из ' + pages, (n - 1) / pages);
+      const r = await Promise.race([w.recognize(canvas, {}, { blocks: true, text: false }), stopped]);
+      return r.data.blocks;
+    },
+    finish() { if (over) return; end(); modalOnClose = null; closeModal(); },
+  };
+}
 function speak(text, rate = 0.9) { try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = rate; const v = speechSynthesis.getVoices().find(v => /^en(-|_)US/i.test(v.lang)); if (v) u.voice = v; speechSynthesis.speak(u); } catch (e) {} }
 
 /* ================= облако ================= */
@@ -663,7 +714,9 @@ $('#fileIn').onchange = async e => {
       if (isPdf) {
         await loadPdf();
         // PDF становится обычной EPUB-книгой: дальше всё как у EPUB
-        buf = (await window.LRPdf.convert(buf, name, p => toast('Переделываю PDF в книгу… ' + Math.round(p * 100) + '%', 60000))).buf;
+        let ocr = /** @type {any} */ (null);
+        try { buf = (await window.LRPdf.convert(buf, name, (p, info) => { if (!(info && info.ocr)) toast('Переделываю PDF в книгу… ' + Math.round(p * 100) + '%', 60000); }, { ocr: async pages => (ocr = await askOcr(pages)) })).buf; }
+        finally { if (ocr) ocr.finish(); }
       }
       const meta = await readMeta(buf, name);
       const id = 'b' + uid(); await files.put(id, buf);
@@ -1793,8 +1846,9 @@ $('#rMark').onclick = async () => {
 
 /* --- модальная шторка --- */
 const modal = $('#modal'), scrim = $('#scrim');
-function openModal(kids, opts = {}) { $('#modalBody').replaceChildren(...kids); modal.classList.toggle('tall', !!opts.tall); scrim.classList.toggle('clear', !!opts.clear); modal.classList.add('open'); scrim.classList.add('on'); modal.setAttribute('aria-hidden', 'false'); }
-function closeModal() { modal.classList.remove('open'); scrim.classList.remove('on'); modal.setAttribute('aria-hidden', 'true'); }
+function openModal(kids, opts = {}) { modalOnClose = opts.onClose || null; $('#modalBody').replaceChildren(...kids); modal.classList.toggle('tall', !!opts.tall); scrim.classList.toggle('clear', !!opts.clear); modal.classList.add('open'); scrim.classList.add('on'); modal.setAttribute('aria-hidden', 'false'); }
+let modalOnClose = null; // закрыли шторку (кнопкой, касанием мимо, жестом) — сказать тому, кто её открыл
+function closeModal() { const f = modalOnClose; modalOnClose = null; if (f) f(); modal.classList.remove('open'); scrim.classList.remove('on'); modal.setAttribute('aria-hidden', 'true'); }
 scrim.onclick = closeModal;
 (() => { let y0 = null; const g = modal.querySelector('.grab'); g.addEventListener('pointerdown', e => { y0 = e.clientY; g.setPointerCapture(e.pointerId); }); g.addEventListener('pointerup', e => { if (y0 != null && e.clientY - y0 > 40) closeModal(); y0 = null; }); })();
 

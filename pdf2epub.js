@@ -1,6 +1,6 @@
 // PDF → EPUB прямо на устройстве: текст собирается в абзацы и главы, картинки уменьшаются и сжимаются.
 // Получается обычная EPUB-книга, дальше с ней работает читалка, перевод и синхронизация как с любой другой.
-// Сканы (страницы-картинки без текста) не поддерживаются: распознавания текста здесь нет.
+// Сканы (страницы-картинки без текста) распознаются на устройстве (tesseract.js, lib/ocr/), если человек согласен: ocrItems → itemsToLines.
 // Чистая часть (layoutToBlocks, blocksToChapters, buildEpub) проверяется в Node: tests/pdf2epub.test.js.
 (function (root) {
   'use strict';
@@ -292,10 +292,57 @@
     return c;
   }
 
-  // code pdf_user: сайт показывает текст ошибки как есть и не пишет её в журнал
-  const scanError = () => Object.assign(new Error('В этом PDF нет текста: похоже, это скан страниц. Такие файлы пока не поддерживаются.'), { code: 'pdf_user' });
+  // Распознанный скан (блоки tesseract.js: абзацы → строки → слова, координаты в пикселях картинки)
+  // → элементы текста в виде pdf.js. Дальше скан собирается в строки, абзацы и главы тем же кодом, что и обычный PDF.
+  const OCR_LINE_CONF = 45; // строка с меньшей уверенностью — пятна, рамки, куски картинок
+  function ocrItems(blocks, scale, pageH) {
+    const items = [];
+    for (const b of blocks || []) for (const p of (b && b.paragraphs) || []) for (const l of (p && p.lines) || []) {
+      const lb = l && l.bbox; if (!lb || !(l.confidence >= OCR_LINE_CONF)) continue;
+      const ws = (l.words || []).filter(w => w && w.bbox && /[A-Za-z0-9]/.test(w.text || ''));
+      const all = (l.words || []).reduce((s, w) => s + String((w && w.text) || '').length, 0);
+      const good = ws.reduce((s, w) => s + w.text.replace(/[^A-Za-z0-9]/g, '').length, 0);
+      if (!ws.length || good < all * 0.5) continue; // больше мусора, чем букв
+      // кегль — по высоте строки (без выносных элементов, если они известны): заголовки выйдут крупнее текста
+      const ra = l.rowAttributes || {};
+      const size = ((ra.rowHeight > 0 ? ra.rowHeight - (ra.descenders > 0 ? ra.descenders : 0) : (lb.y1 - lb.y0) * 0.8)) / scale;
+      const base = l.baseline && l.baseline.y0 > 0 ? (l.baseline.y0 + l.baseline.y1) / 2 : lb.y1;
+      if (!(size > 0)) continue;
+      for (const w of ws) items.push({ str: w.text, transform: [size, 0, 0, size, w.bbox.x0 / scale, pageH - base / scale], width: (w.bbox.x1 - w.bbox.x0) / scale, height: size });
+    }
+    return items;
+  }
 
-  async function convert(buf, name, onProgress) {
+  // Распознать страницы скана: каждая рисуется отдельно и сразу освобождается (на iPhone мало памяти)
+  const OCR_PX = 6e6; // пикселей на страницу: около 300 точек на дюйм для обычной книги
+  async function ocrPages(doc, ocr, onProgress) {
+    const pages = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const vp = page.getViewport({ scale: 1 });
+      const scale = Math.min(4, Math.sqrt(OCR_PX / (vp.width * vp.height)));
+      const canvas = await renderPage(page, scale);
+      let blocks;
+      try { blocks = await ocr.recognize(canvas); } finally { canvas.width = canvas.height = 0; page.cleanup(); }
+      const items = ocrItems(blocks, scale, vp.height);
+      const gutter = findGutter(items, vp.width, vp.height);
+      if (gutter == null) pages.push({ h: vp.height, lines: itemsToLines(items, vp.height), images: [] });
+      else {
+        const side = it => it.transform[4] + it.width / 2 < gutter;
+        pages.push({ h: vp.height, lines: itemsToLines(items.filter(side), vp.height), images: [] });
+        pages.push({ h: vp.height, lines: itemsToLines(items.filter(it => !side(it)), vp.height), images: [] });
+      }
+      if (onProgress) onProgress(n / doc.numPages, { ocr: true, page: n, pages: doc.numPages });
+    }
+    return pages;
+  }
+
+  // code pdf_user: сайт показывает текст ошибки как есть и не пишет её в журнал
+  const scanError = () => Object.assign(new Error('В этом PDF нет текста: похоже, это скан страниц. Без распознавания его не прочитать.'), { code: 'pdf_user' });
+  const SCAN_PROBE = 10; // страниц по всей книге для проверки «это скан»: тогда картинки страниц не вырезаем зря
+
+  // opts.ocr(pages) — для скана: спросить человека и вернуть распознавание { recognize(canvas) → blocks } или null
+  async function convert(buf, name, onProgress, opts = {}) {
     const lib = root.pdfjsLib;
     lib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
     // isEvalSupported: false закрывает выполнение кода из шрифтов PDF (CVE-2024-4367)
@@ -306,7 +353,13 @@
       let info = {}; try { info = (await doc.getMetadata()).info || {}; } catch (e) {}
       const { title, author } = pickTitle(info, name);
       const pages = [], images = []; let chars = 0, cover = null;
-      for (let n = 1; n <= doc.numPages; n++) {
+      // текст есть хоть где-то из десяти страниц по всей книге — не скан (обложка и картинки в начале не обманут)
+      const probe = [...new Set(Array.from({ length: Math.min(SCAN_PROBE, doc.numPages) }, (_, i) => 1 + Math.floor(i * doc.numPages / Math.min(SCAN_PROBE, doc.numPages))))];
+      let probeChars = 0;
+      for (const n of probe) { const tc = await (await doc.getPage(n)).getTextContent(); probeChars += tc.items.reduce((s, it) => s + String(it.str || '').trim().length, 0); }
+      const scan = probeChars < probe.length * 20;
+      if (scan) { const p1 = await doc.getPage(1); const c = await renderPage(p1, 400 / p1.getViewport({ scale: 1 }).width); cover = await toJpeg(c, 0.75); c.width = c.height = 0; }
+      for (let n = 1; !scan && n <= doc.numPages; n++) {
         const page = await doc.getPage(n);
         const vp = page.getViewport({ scale: 1 });
         const tc = await page.getTextContent();
@@ -347,9 +400,15 @@
         page.cleanup();
         if (onProgress) onProgress(n / doc.numPages);
       }
-      if (chars < Math.max(200, doc.numPages * 20)) throw scanError();
-      const chapters = blocksToChapters(layoutToBlocks(pages));
-      if (!chapters.length) throw scanError();
+      let chapters = chars < Math.max(200, doc.numPages * 20) ? [] : blocksToChapters(layoutToBlocks(pages));
+      if (!chapters.length) {
+        // скан страниц: распознать текст, если человек согласен; картинки страниц в книгу не идут
+        const ocr = opts.ocr ? await opts.ocr(doc.numPages) : null;
+        if (!ocr) throw scanError();
+        images.length = 0;
+        chapters = blocksToChapters(layoutToBlocks(await ocrPages(doc, ocr, onProgress)));
+        if (!chapters.length) throw Object.assign(new Error('Не удалось распознать текст: страницы слишком нечёткие или текст не на английском.'), { code: 'pdf_user' });
+      }
       const id = 'pdf-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       return { buf: await buildEpub(root.JSZip, { title, author, chapters, images, cover, id }), title, author };
     } finally { doc.destroy(); }
@@ -368,6 +427,6 @@
     return { title: nm || 'Без названия', author: '' };
   }
 
-  const api = { convert, pickTitle, findGutter, itemsToLines, stripRunning, layoutToBlocks, blocksToChapters, buildEpub };
+  const api = { convert, ocrItems, pickTitle, findGutter, itemsToLines, stripRunning, layoutToBlocks, blocksToChapters, buildEpub };
   if (typeof module === 'object' && module.exports) module.exports = api; else root.LRPdf = api;
 })(typeof self !== 'undefined' ? self : this);
