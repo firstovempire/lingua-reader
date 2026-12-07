@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VER = 46; // как в sw.js (lingua-vNN), видно в профиле
+const VER = 47; // как в sw.js (lingua-vNN), видно в профиле
 
 /* ================= утилиты ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -816,6 +816,16 @@ $('#wExport').onclick = exportWords;
 
 /* ================= повторение (карточки) ================= */
 const INTERVALS = [1, 3, 7, 21, 60], SWIPE = 90, QUICK = 5; // QUICK — короткий круг «пока жду автобус»
+const MISS_BACK = 2; // ошибка отодвигает слово на две ступени, а не в самое начало: «раз в 60 дней» → «раз в 7 дней»
+const DIRS = ['en', 'ru', 'cloze']; // что на лицевой стороне: слово, перевод или предложение из книги с пропуском
+// пропуск возможен, если слово стоит в своём предложении (обычно так: сохраняется ровно выделенное в книге)
+const hasCloze = w => !!w.s && (w.w || '').length > 1 && w.s.toLowerCase().includes(w.w.toLowerCase());
+// направление карточки; во «Вперемешку» выпадает случайно и запоминается, чтобы не менялось при перевороте
+function cardDir(w) {
+  let d = S.revDir || 'en';
+  if (d === 'mix') { rv.dirs = rv.dirs || rv.queue.map(() => DIRS[Math.floor(Math.random() * DIRS.length)]); d = rv.dirs[rv.pos]; } // на весь круг сразу
+  return d === 'cloze' && !hasCloze(w) ? 'en' : d;
+}
 let rv = null; // { mode, queue:[id], pos, shown, got:[id], miss:[id] }
 const isDue = w => (w.due || 0) <= Date.now();
 const wById = id => words.find(w => w.id === id);
@@ -841,7 +851,13 @@ function beep(good) {
   } catch (e) {}
 }
 function markSentence(s, word, blank) {
-  const span = h('span', { lang: 'en', class: 'rv-sent' }); const i = (s || '').toLowerCase().indexOf((word || '').toLowerCase());
+  const span = h('span', { lang: 'en', class: 'rv-sent' });
+  if (blank && s && word) { // в карточке с пропуском прячем каждое вхождение слова, иначе ответ виден рядом
+    const low = s.toLowerCase(), wl = word.toLowerCase(); let from = 0, k;
+    while ((k = low.indexOf(wl, from)) >= 0) { span.append(s.slice(from, k), h('span', { class: 'rv-blank', text: ' '.repeat(Math.max(6, word.length + 2)) })); from = k + word.length; }
+    span.append(s.slice(from)); return span;
+  }
+  const i = (s || '').toLowerCase().indexOf((word || '').toLowerCase());
   if (i < 0) { span.textContent = s || ''; return span; }
   span.append(s.slice(0, i), blank ? h('span', { class: 'rv-blank', text: ' '.repeat(Math.max(6, word.length + 2)) }) : h('mark', { text: s.slice(i, i + word.length) }), s.slice(i + word.length));
   return span;
@@ -858,8 +874,8 @@ function renderReview() {
   const total = rv.queue.length, done = rv.pos >= total;
   head.append(h('span', { class: 'muted', style: 'font-size:15px', text: total ? (done ? 'Круг пройден' : (rv.pos + 1) + ' из ' + total) : '' }), sound);
   // направление
-  box.append(h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Что показывать сначала' }, [['en', 'EN → RU', 'слово'], ['ru', 'RU → EN', 'перевод'], ['mix', 'Вперемешку', 'оба']].map(([v, t, sub]) =>
-    h('button', { role: 'radio', 'aria-checked': String((S.revDir || 'en') === v), style: 'min-height:46px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px', onclick: () => { S.revDir = v; saveS(); if (rv) rv.shown = false; renderReview(); } }, h('span', { text: t }), h('small', { style: 'font-size:11px;font-weight:500;color:var(--ink2)', text: sub })))));
+  box.append(h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Что показывать сначала' }, [['en', 'EN → RU', 'слово'], ['ru', 'RU → EN', 'перевод'], ['cloze', 'Пропуск', 'в тексте'], ['mix', 'Микс', 'всё']].map(([v, t, sub]) =>
+    h('button', { role: 'radio', 'aria-checked': String((S.revDir || 'en') === v), style: 'min-height:46px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px', onclick: () => { S.revDir = v; saveS(); if (rv) { rv.shown = false; rv.dirs = null; } renderReview(); } }, h('span', { text: t }), h('small', { style: 'font-size:11px;font-weight:500;color:var(--ink2)', text: sub })))));
   // режимы
   const dueN = words.filter(isDue).length, missN = words.filter(w => w.missed).length;
   const chip = (on, label, fn, dot) => h('button', { class: 'chip' + (on ? ' on' : ''), 'aria-pressed': String(on), onclick: fn }, dot ? h('i', { class: 'dot' }) : null, label);
@@ -880,19 +896,21 @@ function renderReview() {
   if (done) { renderResult(box); return; }
 
   const w = wById(rv.queue[rv.pos]); if (!w) { rv.pos++; renderReview(); return; }
-  const dir = S.revDir || 'en', ruFirst = dir === 'ru' || (dir === 'mix' && rv.pos % 2 === 1);
+  const dir = cardDir(w), ruFirst = dir === 'ru', cloze = dir === 'cloze';
   const b = books.find(x => x.id === w.bookId);
   const ok = h('div', { class: 'rv-ov ok' }, svgEl('<circle cx="60" cy="60" r="52" stroke-width="4" opacity=".35"/><path d="M36 62l16 16 32-36"/>', '0 0 120 120'));
   const no = h('div', { class: 'rv-ov no' }, svgEl('<circle cx="60" cy="60" r="52" stroke-width="4" opacity=".35"/><path d="M42 42l36 36M78 42L42 78"/>', '0 0 120 120'));
   const card = h('div', { class: 'rv-card enter', role: 'button', tabindex: '0', 'aria-label': rv.shown ? 'Карточка' : 'Показать ответ' }, ok, no,
     h('span', { class: 'rv-book', text: b ? b.title : '' }));
   // лицевая сторона — только слово (или перевод): предложение подсказывает ответ, его показываем после переворота
-  if (ruFirst) card.append(h('span', { class: 'rv-tr', text: w.tr || '' }));
+  // пропуск: предложение с пустым местом и перевод как подсказка; после переворота предложение целиком — на обороте
+  if (cloze && !rv.shown) card.append(h('span', { class: 'rv-cloze' }, markSentence(w.s, w.w, true)), h('span', { class: 'rv-tr rv-tr-hint', text: w.tr || '' }));
+  else if (ruFirst || cloze) card.append(h('span', { class: 'rv-tr', text: w.tr || '' }));
   else card.append(h('span', { class: 'rv-word', lang: 'en', text: w.w }));
-  if (!rv.shown) card.append(h('span', { class: 'muted', style: 'font-size:14px', text: ruFirst ? 'Вспомните слово на английском · коснитесь, чтобы проверить' : 'Вспомните перевод · коснитесь, чтобы проверить' }));
+  if (!rv.shown) card.append(h('span', { class: 'muted', style: 'font-size:14px', text: cloze ? 'Какое слово пропущено? · коснитесь, чтобы проверить' : ruFirst ? 'Вспомните слово на английском · коснитесь, чтобы проверить' : 'Вспомните перевод · коснитесь, чтобы проверить' }));
   else {
     const back = h('div', { class: 'rv-back' },
-      ruFirst ? h('span', { class: 'rv-word', lang: 'en', text: w.w }) : h('span', { class: 'rv-tr', text: w.tr || '' }),
+      ruFirst || cloze ? h('span', { class: 'rv-word', lang: 'en', text: w.w }) : h('span', { class: 'rv-tr', text: w.tr || '' }),
       w.tc ? h('span', { class: 'muted', style: 'font-size:14px', text: w.tc }) : null,
       w.exp ? h('span', { class: 'rv-exp', text: w.exp }) : null,
       w.s ? h('button', { class: 'rv-sbtn', 'aria-label': 'Прослушать предложение', onclick: ev => { ev.stopPropagation(); if (ev.detail === 0) speak(w.s, 0.85); } }, markSentence(w.s, w.w, false), ico('speak', 16)) : null,
@@ -930,7 +948,7 @@ function commit(card, good) {
   setTimeout(() => {
     if (w) {
       if (good) { w.box = Math.min((w.box || 0) + 1, INTERVALS.length); w.due = Date.now() + INTERVALS[w.box - 1] * DAY; w.missed = false; rv.got.push(w.id); today().got++; }
-      else { w.box = 0; w.due = Date.now() + 10 * 60000; w.missed = true; rv.miss.push(w.id); }
+      else { w.box = Math.max(0, (w.box || 0) - MISS_BACK); w.due = Date.now() + 10 * 60000; w.missed = true; rv.miss.push(w.id); }
       w.seen = Date.now(); today().rev++; LS.set('lr_days', days); saveWords();
     }
     rv.pos++; rv.shown = false; committing = false; renderReview();

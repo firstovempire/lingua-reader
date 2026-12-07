@@ -214,6 +214,90 @@ test('библиотека: «Пора повторить» запускает �
   expect(errors).toEqual([]);
 });
 
+// карточки: слова для повторения, все «пора повторить»
+const BOOK = 'cat-jane-austen_pride-and-prejudice';
+const rvWord = (id, extra) => Object.assign({ id, bookId: BOOK, w: 'countenance', tr: 'выражение лица', s: 'Her countenance was a picture of calm.', st: 'Её лицо было спокойным.', t: T0, box: 0, seen: T0, due: T0 }, extra);
+async function review(browser, ws, s = {}, size = SIZES[1]) {
+  const r = await phone(browser, size, { seed: Object.assign({}, SEED, { lr_words: ws, lr_s: Object.assign({ level: 'B1' }, s) }) });
+  await r.page.goto('/');
+  await r.page.locator('#tabbar button[data-go=Review]').click();
+  await expect(r.page.locator('.rv-card')).toBeVisible();
+  return r;
+}
+const stored = (page, id) => page.evaluate(id => JSON.parse(localStorage.getItem('lr_words')).find(w => w.id === id), id);
+
+test('ошибка отодвигает слово на две ступени, а не в начало', async ({ browser }) => {
+  const { page, errors } = await review(browser, [rvWord('a', { box: 5 }), rvWord('b', { w: 'calm', box: 1 })]);
+  await page.locator('.rv-hint.no').click();
+  await expect(page.locator('#revBox header')).toContainText('2 из 2');
+  await page.locator('.rv-hint.no').click();
+  await expect(page.locator('#revBox')).toContainText('Итог круга');
+  const a = await stored(page, 'a'), b = await stored(page, 'b');
+  expect([a.box, a.missed], 'было «раз в 60 дней» — станет «раз в 7 дней»').toEqual([3, true]);
+  expect([b.box, b.missed], 'ниже нуля не опускается').toEqual([0, true]);
+  expect(a.due - Date.now()).toBeLessThan(11 * 60000); // вернётся через 10 минут, как и раньше
+  expect(errors).toEqual([]);
+});
+
+test('после ошибки верный ответ поднимает слово с той ступени, куда оно отошло', async ({ browser }) => {
+  const { page, errors } = await review(browser, [rvWord('a', { box: 5 })]);
+  await page.locator('.rv-hint.no').click();
+  await page.getByRole('button', { name: /Прогнать не угаданные/ }).click();
+  await page.locator('.rv-hint.ok').click();
+  await expect(page.locator('#revBox')).toContainText('Итог круга');
+  const a = await stored(page, 'a');
+  expect(a.box).toBe(4);
+  expect(Math.round((a.due - Date.now()) / 86400000)).toBe(21);
+  expect(errors).toEqual([]);
+});
+
+for (const size of SIZES) test('пропуск в предложении: слово спрятано, перевод — подсказка, после касания ответ ' + size.width + '×' + size.height, async ({ browser }, info) => {
+  const { page, errors } = await review(browser, [rvWord('a', { s: 'Her countenance, a calm countenance, was a picture.' })], { revDir: 'cloze' }, size);
+  const card = page.locator('.rv-card');
+  await expect(card.locator('.rv-blank')).toHaveCount(2); // каждое вхождение спрятано
+  await expect(card).not.toContainText('countenance');
+  await expect(card).toContainText('выражение лица');
+  await expect(card).toContainText('Какое слово пропущено');
+  const hints = await box(page, '.rv-hints');
+  expect(hints.y + hints.height, 'кнопки «Угадал/Не угадал» видны').toBeLessThanOrEqual(size.height);
+  await noSideScroll(page);
+  await expect(card).not.toHaveClass(/enter/); await page.waitForTimeout(300); // карточка проявилась
+  await info.attach('пропуск ' + size.width, { body: await page.screenshot(), contentType: 'image/png' });
+  await card.click();
+  await expect(card.locator('.rv-word')).toHaveText('countenance');
+  await expect(card.locator('.rv-blank')).toHaveCount(0);
+  await expect(card.locator('mark')).toHaveText('countenance');
+  await page.waitForTimeout(300);
+  await info.attach('пропуск, оборот ' + size.width, { body: await page.screenshot(), contentType: 'image/png' });
+  expect(errors).toEqual([]);
+});
+
+test('пропуск: слово без своего предложения показывается обычной карточкой', async ({ browser }) => {
+  const { page, errors } = await review(browser, [rvWord('a', { s: '' }), rvWord('b', { w: 'ran', s: 'He runs fast.' })], { revDir: 'cloze' });
+  const card = page.locator('.rv-card');
+  await expect(card.locator('.rv-word')).toHaveText('countenance');
+  await expect(card.locator('.rv-blank')).toHaveCount(0);
+  await page.locator('.rv-hint.ok').click();
+  await expect(card.locator('.rv-word')).toHaveText('ran');
+  expect(errors).toEqual([]);
+});
+
+test('микс: направление случайное и не меняется при перевороте', async ({ browser }) => {
+  const { page, errors } = await review(browser, [rvWord('a', { due: T0 }), rvWord('b', { w: 'calm', tr: 'спокойный', s: 'She was calm.', due: T0 + 1 }), rvWord('c', { w: 'picture', tr: 'картина', s: 'A picture.', due: T0 + 2 })]);
+  await page.evaluate(() => { const seq = [0.5, 0.9, 0.1]; let i = 0; Math.random = () => i < seq.length ? seq[i++] : 0.99; }); // ru, cloze, en
+  await page.getByRole('radio', { name: /Микс/ }).click();
+  const card = page.locator('.rv-card');
+  await expect(card.locator('.rv-tr')).toHaveText('выражение лица'); // RU → EN
+  await expect(card.locator('.rv-word')).toHaveCount(0);
+  await card.click(); await expect(card.locator('.rv-word')).toHaveText('countenance');
+  await card.click(); await expect(card.locator('.rv-tr').first()).toHaveText('выражение лица'); // осталось RU → EN
+  await page.locator('.rv-hint.ok').click();
+  await expect(card.locator('.rv-blank')).toHaveCount(1); // пропуск
+  await page.locator('.rv-hint.ok').click();
+  await expect(card.locator('.rv-word')).toHaveText('picture'); // EN → RU
+  expect(errors).toEqual([]);
+});
+
 test('статистика книги: прогресс, слова из книги и лексика', async ({ browser }, info) => {
   const { page, errors } = await phone(browser, SIZES[0]);
   await page.goto('/');
