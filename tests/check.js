@@ -9,7 +9,7 @@ const fail = m => { console.error('✗ ' + m); bad++; };
 const ok = m => console.log('✓ ' + m);
 
 // 1. синтаксис
-for (const f of ['app.js', 'sw.js', 'config.js']) {
+for (const f of ['app.js', 'sw.js', 'config.js', 'pdf2epub.js']) {
   try { new Function(read(f)); ok('синтаксис ' + f); } catch (e) { fail('синтаксис ' + f + ': ' + e.message); }
 }
 

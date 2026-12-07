@@ -5,7 +5,8 @@
   "scripts": {
     "check": "node tests/check.js",
     "types": "tsc -p .",
-    "test": "node tests/check.js && tsc -p . && playwright test"
+    "unit": "node --test \"tests/*.test.js\"",
+    "test": "node tests/check.js && node --test \"tests/*.test.js\" && tsc -p . && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.0",

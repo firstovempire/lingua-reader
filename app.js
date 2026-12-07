@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VER = 45; // как в sw.js (lingua-vNN), видно в профиле
+const VER = 46; // как в sw.js (lingua-vNN), видно в профиле
 
 /* ================= утилиты ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -63,6 +63,12 @@ let epubP = null;
 const loadEpub = () => /** @type {any} */ (window).ePub ? Promise.resolve() : epubP || (epubP = (async () => {
   const add = src => new Promise((ok, no) => { const el = document.createElement('script'); el.src = src; el.onload = ok; el.onerror = () => { el.remove(); no(new Error('Не удалось загрузить читалку. Проверьте интернет.')); }; document.head.append(el); });
   try { await add('lib/jszip.min.js'); await add('lib/epub.min.js'); } catch (e) { epubP = null; throw e; }
+})());
+const addScript = src => new Promise((ok, no) => { const el = document.createElement('script'); el.src = src; el.onload = ok; el.onerror = () => { el.remove(); no(new Error('Не удалось загрузить обработку PDF. Проверьте интернет.')); }; document.head.append(el); });
+// переделка PDF (pdf.js ~370 КБ + обработчик ~1,1 МБ) нужна только при добавлении PDF
+let pdfP = null;
+const loadPdf = () => window.LRPdf ? Promise.resolve() : pdfP || (pdfP = (async () => {
+  try { await loadEpub(); await addScript('lib/pdf.min.js'); await addScript('pdf2epub.js'); } catch (e) { pdfP = null; throw e; }
 })());
 function speak(text, rate = 0.9) { try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = rate; const v = speechSynthesis.getVoices().find(v => /^en(-|_)US/i.test(v.lang)); if (v) u.voice = v; speechSynthesis.speak(u); } catch (e) {} }
 
@@ -585,7 +591,7 @@ function renderLib() {
         h('span', { class: 'muted', style: 'font-size:13px', text: due + ' ' + plural(due, 'слово', 'слова', 'слов') + ' · ' + (due > n ? 'начнём с ' + n + ', ' : '') + 'около минуты' })),
       h('button', { class: 'btn dark', onclick: () => { startRound('quick'); show('Review'); } }, 'Начать')));
   }
-  if (!books.length) { list.append(h('li', { class: 'empty', style: 'display:block;border:0' }, h('div', { style: 'font-family:var(--serif);font-size:18px;color:var(--ink);margin-bottom:6px', text: 'Пока нет книг' }), 'Нажмите «+ EPUB» и выберите файл книги на английском — или возьмите бесплатную классику из каталога.', h('div', { style: 'margin-top:14px' }, h('button', { class: 'btn primary', onclick: openCatalog }, 'Открыть каталог')))); return; }
+  if (!books.length) { list.append(h('li', { class: 'empty', style: 'display:block;border:0' }, h('div', { style: 'font-family:var(--serif);font-size:18px;color:var(--ink);margin-bottom:6px', text: 'Пока нет книг' }), 'Нажмите «+ EPUB / PDF» и выберите файл книги на английском — или возьмите бесплатную классику из каталога.', h('div', { style: 'margin-top:14px' }, h('button', { class: 'btn primary', onclick: openCatalog }, 'Открыть каталог')))); return; }
   // книги каталога, которые ещё не сохранены целиком, докачиваются фоном (по одной)
   setTimeout(saveAllCats, 2000);
   sorted.forEach(b => {
@@ -641,16 +647,23 @@ async function delBook(b) {
 $('#fileIn').onchange = async e => {
   const fl = [...e.target.files]; e.target.value = '';
   for (const f of fl) {
-    if (!/\.epub$/i.test(f.name) && f.type !== 'application/epub+zip') { toast('«' + f.name + '» — не EPUB'); continue; }
+    const isPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
+    if (!isPdf && !/\.epub$/i.test(f.name) && f.type !== 'application/epub+zip') { toast('«' + f.name + '» — не EPUB и не PDF'); continue; }
     toast('Добавляю «' + f.name + '»…', 30000);
     try {
-      const buf = await f.arrayBuffer(); const meta = await readMeta(buf, f.name.replace(/\.epub$/i, ''));
+      let buf = await f.arrayBuffer(); const name = f.name.replace(/\.(epub|pdf)$/i, '');
+      if (isPdf) {
+        await loadPdf();
+        // PDF становится обычной EPUB-книгой: дальше всё как у EPUB
+        buf = (await window.LRPdf.convert(buf, name, p => toast('Переделываю PDF в книгу… ' + Math.round(p * 100) + '%', 60000))).buf;
+      }
+      const meta = await readMeta(buf, name);
       const id = 'b' + uid(); await files.put(id, buf);
       const nb = Object.assign({ id, added: Date.now(), pct: 0 }, meta);
       books.unshift(nb); saveBooks(); renderLib();
       if (CLOUD) { try { await uploadBook(nb, buf); toast('Добавлено: ' + meta.title); } catch (err) { toast('Книга добавлена, но не загрузилась в облако: ' + err.message, 5000); } }
       else toast('Добавлено: ' + meta.title);
-    } catch (err) { toast('Не удалось прочитать файл: ' + err.message, 5000); }
+    } catch (err) { toast(err.code === 'pdf_user' ? err.message : 'Не удалось прочитать файл: ' + err.message, 6000); if (err.code !== 'pdf_user') logErr('pdf', err); }
   }
 };
 /* ================= каталог бесплатной классики ================= */

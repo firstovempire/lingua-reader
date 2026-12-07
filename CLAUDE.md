@@ -11,6 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - Всё сразу: `npm test` (локально с установленным Chrome: `PW_CHANNEL=chrome npm test`). То же запускает GitHub Action `checks.yml` на каждый push в `main` и PR.
 - Быстрые проверки: `npm run check` (`tests/check.js`: синтаксис, виды данных `KARR` ↔ `check (kind in …)` в `schema.sql`, `VER` ↔ `lingua-vNN`, файлы `SHELL`, относительные пути, секреты).
+- Юнит-тесты без браузера: `npm run unit` (`tests/*.test.js`, `node --test`): сборка абзацев, глав и EPUB из строк PDF. Тестовые PDF собирает `tests/make-pdf.js`, браузерная переделка — `tests/pdf.spec.js`.
 - Типы: `npm run types` (TypeScript только проверяет `app.js` через `// @ts-check`; внешние имена — в `types.d.ts`).
 - Браузерные тесты (Playwright): `tests/sync.spec.js` — синхронизация двух «устройств» на поддельном Supabase (`tests/fake-supabase.js`, сессия кладётся в localStorage, запросы перехватываются), `tests/mobile.spec.js` — вёрстка на телефонах 375×553…430×740, переезд кэша, открытие книги. Сервер тестов — `tests/serve.js`, service worker в тестах выключен.
 - Локальный запуск: `python -m http.server 8765 --bind 127.0.0.1` и открыть `http://localhost:8765` (service worker регистрируется только на https и `http://localhost`).
@@ -24,6 +25,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Бэкенд: Supabase (проект `cbxhdemmwxzmksuthzue`): Google-вход, таблица `items` (синхронизация), `user_secrets` (ключи Gemini), бакет `books`. Схема — `supabase/schema.sql`, применяется вручную через SQL Editor и должна оставаться повторно запускаемой.
 - Перевод: Edge Function `supabase/functions/translate` (регион Париж, `eu-west-3`, потому что Gemini не работает из России). Деплоится GitHub Action при изменениях в `supabase/functions/**` в `main`. Verify JWT выключен намеренно: функция сама проверяет пользователя.
 - Каталог классики: `catalog/` (EPUB из Standard Ebooks, только public domain в США и РФ). Список — `catalog.json`, обложки — `covers/<id>.jpg`. Книги каталога читаются по главам из `catalog/books/<id>/` (после добавления или замены EPUB — `node catalog/unpack.js` и `node catalog/stats.js`); целиком для чтения без сети они сохраняются фоном в кэш `lr-books` (`saveCat`). Полные `.epub` остаются для старых копий в IndexedDB. `build.py` завязан на пути чужой машины (`/home/claude/...`) и здесь как есть не запустится.
+- PDF: кнопка «EPUB / PDF» переделывает PDF в EPUB прямо на устройстве (`pdf2epub.js` + `lib/pdf.min.js`/`lib/pdf.worker.min.js` — pdf.js 3.11 legacy, грузятся только при добавлении PDF). Дальше это обычная книга, в бакет уходит уже EPUB. Сканы без текста и PDF с паролем отклоняются (ошибка с `code: 'pdf_user'` показывается как есть), распознавания текста нет. pdf.js открывать только с `isEvalSupported: false`.
 - `README.md` — инструкция по первичной настройке (вход Google, Supabase, типовые ошибки); её раздел про ручную выкладку в Netlify устарел.
 
 ## Архитектура `app.js`

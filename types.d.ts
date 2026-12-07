@@ -7,6 +7,7 @@ interface Window {
   webkitAudioContext: typeof AudioContext; // старый Safari
   __rz: any; // таймер пересчёта раскладки книги
   __lr: any; // отладка в консоли
+  LRPdf: any; // pdf2epub.js: переделка PDF в EPUB
 }
 
 // дополнительные поля ошибок, которые сайт передаёт между функциями

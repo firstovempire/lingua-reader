@@ -22,6 +22,8 @@ jobs:
       - run: npm ci
       - name: Быстрые проверки
         run: node tests/check.js
+      - name: Юнит-тесты (переделка PDF)
+        run: node --test "tests/*.test.js"
       - name: Проверка типов
         run: npx tsc -p .
       - run: npx playwright install --with-deps chromium
