@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VER = 48; // как в sw.js (lingua-vNN), видно в профиле
+const VER = 49; // как в sw.js (lingua-vNN), видно в профиле
 
 /* ================= утилиты ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -84,6 +84,10 @@ const DEF = { level: '', font: 'lit', size: 19, lh: 'm', margin: 'm', theme: 'pa
 let S = Object.assign({}, DEF, LS.get('lr_s', {}));
 const fixModel = () => { if (!S.model || /^gemini-(2\.5|3\.8)-flash$/.test(S.model)) S.model = DEF.model; };
 fixModel();
+// «Знаю» из «Слов главы» — основы слов в настройках S.known: синхронизируются с ними и складываются с разных устройств
+const KNOWN_MAX = 5000;
+const mergeKnown = (...lists) => { const out = [...new Set(lists.flatMap(l => Array.isArray(l) ? l : []))]; return out.length > KNOWN_MAX ? out.slice(-KNOWN_MAX) : out; };
+if (localStorage.getItem('lr_known')) { S.known = mergeKnown(S.known, LS.get('lr_known', [])); LS.set('lr_s', S); localStorage.removeItem('lr_known'); } // отметки до синхронизации
 const saveS = () => { LS.set('lr_s', S); schedule(); };
 let books = LS.get('lr_books', []);
 let words = LS.get('lr_words', []);
@@ -182,6 +186,7 @@ async function pull(full) {
   const srv = new Map(all.map(r => [r.kind + '|' + r.id, r]));
   const stamp = (k, d) => !d ? 0 : k === 'book' ? (d.lastRead || d.added || 0) : Math.max(d.seen || 0, d.t || 0);
   let dropped = false;
+  const myKnown = S.known; // настройки могут уступить серверу, а отметки «Знаю» — нет
   for (const [key, it] of Object.entries(queue)) {
     const r = srv.get(key); if (!r || it.kind === 'day') continue; // статистика дней своя у каждого устройства
     const st = Date.parse(r.updated_at) || 0;
@@ -217,14 +222,17 @@ async function pull(full) {
   });
   books = by.book.sort(byT); words = by.word.sort(byT); notes = by.note.sort(byT); marks = by.mark.sort(byT); days = by.day;
   if (set && !queue['set|S']) { S = Object.assign({}, DEF, set); fixModel(); }
+  const known = mergeKnown(set && set.known, myKnown, S.known), knownAhead = known.length !== ((set && set.known) || []).length;
+  if (known.length) S.known = known;
   LS.set('lr_books', books); LS.set('lr_words', words); LS.set('lr_notes', notes); LS.set('lr_marks', marks); LS.set('lr_days', days); LS.set('lr_s', S);
   snap = EMPTY_SNAP();
   for (const k of Object.keys(KARR)) for (const o of KARR[k]()) snap[k][o.id] = JSON.stringify(o);
   Object.assign(snap.book, ahead); // место на устройстве новее серверного — отправить
   snap.set.S = JSON.stringify(S);
+  if (knownAhead) delete snap.set.S; // на сервере не хватает отметок этого устройства — отправить настройки заново
   LS.set('lr_snap', snap);
   LS.set('lr_pulled', { at: newest ? new Date(newest).toISOString() : '', full: full ? Date.now() : mark.full });
-  if (Object.keys(ahead).length) schedule();
+  if (Object.keys(ahead).length || knownAhead) schedule();
   if (Object.keys(queue).length) flush();
   updSync();
 }
@@ -1162,7 +1170,7 @@ $('#nextCh').onclick = () => { $('#nextCh').classList.remove('on'); next(); };
 let freqP = null, chw = null; // chw — слова текущей главы: { key, list, tr, err }
 const loadFreq = () => freqP || (freqP = fetch('catalog/freq.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).catch(e => { freqP = null; throw e; }));
 const CHW_MIN_WORDS = 150; // короче — титульные страницы, оглавление: слов не ищем
-const knownSet = () => new Set(LS.get('lr_known', []));
+const knownSet = () => new Set(S.known || []);
 function chwSkip() {
   const st = window.LRWords.stem, s = knownSet();
   words.forEach(w => { if (!/\s/.test(w.w || '')) s.add(st(String(w.w).toLowerCase())); });
@@ -1239,7 +1247,7 @@ function renderChapterWords() {
         x.s ? h('div', { class: 'cw-s', lang: 'en' }, markSentence(x.s, x.w, false)) : null),
       h('div', { class: 'cw-acts' },
         isKnown ? h('span', { class: 'cw-st', text: 'Знаю' }) : saved ? h('span', { class: 'cw-st ok' }, ico('check', 16), 'В словаре') : [
-          h('button', { class: 'btn', onclick: () => { const k = LS.get('lr_known', []); k.push(x.stem); LS.set('lr_known', k); renderChapterWords(); } }, 'Знаю'),
+          h('button', { class: 'btn', onclick: () => { S.known = mergeKnown(S.known, [x.stem]); saveS(); renderChapterWords(); } }, 'Знаю'),
           h('button', { class: 'btn dark', disabled: !t, onclick: () => { if (!t) return; addChwWord(x, t); after(); } }, 'В словарь')]));
   });
   const kids = [
@@ -1993,5 +2001,5 @@ boot();
 // читалку подгружаем заранее, когда телефон свободен: «Читать» открывает книгу без ожидания
 setTimeout(() => { const go = () => loadEpub().catch(() => {}); 'requestIdleCallback' in window ? requestIdleCallback(go, { timeout: 4000 }) : go(); }, 1200);
 $('#keySkip').addEventListener('click', () => LS.set('lr_skipkey', true));
-window.__lr = { get rendition() { return rendition; }, get book() { return book; }, S, timings, sync, get queue() { return queue; }, get user() { return user; } };
+window.__lr = { get rendition() { return rendition; }, get book() { return book; }, get S() { return S; }, timings, sync, get queue() { return queue; }, get user() { return user; } };
 })();

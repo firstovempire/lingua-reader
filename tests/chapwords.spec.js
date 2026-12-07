@@ -14,8 +14,7 @@ function sse(prompt) {
   return 'data: ' + JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }) + '\n\n';
 }
 
-async function reader(browser, { size = SIZES[1], s = {}, fail = false, seed = {} } = {}) {
-  const db = new FakeDB();
+async function reader(browser, { size = SIZES[1], s = {}, fail = false, seed = {}, db = new FakeDB() } = {}) {
   const context = await browser.newContext({ viewport: size, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
   await context.route(/fonts\.(googleapis|gstatic)\.com/, r => r.abort());
   await attach(context, db, { loggedIn: true });
@@ -33,7 +32,7 @@ async function reader(browser, { size = SIZES[1], s = {}, fail = false, seed = {
   await page.goto('/');
   await page.locator('#contBox button', { hasText: 'Читать' }).click();
   await expect(page.locator('#loading')).toBeHidden({ timeout: 30000 });
-  return { page, errors, calls };
+  return { page, errors, calls, context };
 }
 const go = (page, href) => page.evaluate(h => window.__lr.rendition.display(h), href);
 const ls = (page, k) => page.evaluate(k => JSON.parse(localStorage.getItem(k) || 'null'), k);
@@ -63,7 +62,7 @@ test('в начале главы плашка, в шторке слова с п�
   const second = await items.nth(1).locator('.cw-w b').textContent();
   await items.nth(1).getByRole('button', { name: 'Знаю' }).click();
   await expect(items.nth(1)).toHaveClass(/done/);
-  expect((await ls(page, 'lr_known')).length).toBe(1);
+  expect(await page.evaluate(() => window.__lr.S.known.length)).toBe(1);
   // «Добавить все» — остальные
   if (n > 2) {
     await page.getByRole('button', { name: 'Добавить все · ' + (n - 2) }).click();
@@ -149,4 +148,64 @@ for (const flow of ['paged', 'scroll']) for (const size of SIZES) test('вёрс
   await expect.poll(async () => { const r = await page.getByRole('button', { name: 'Читать' }).boundingBox(); return r.y + r.height; }, { message: 'кнопка «Читать» видна' }).toBeLessThanOrEqual(size.height);
   await info.attach('шторка ' + flow + ' ' + size.width, { body: await page.screenshot(), contentType: 'image/png' });
   expect(errors).toEqual([]);
+});
+
+// «Знаю» на всех устройствах: отметки едут в настройках (S.known) и складываются
+const sheetWords = async page => {
+  await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
+  await pill(page).click();
+  await expect(page.locator('#modalBody .cw-it').first().locator('.cw-tr')).toContainText('перевод-');
+  return page.locator('#modalBody .cw-it .cw-w b').allTextContents();
+};
+const knowRow = async (page, i) => {
+  const row = page.locator('#modalBody .cw-it').nth(i);
+  const w = await row.locator('.cw-w b').textContent();
+  await row.getByRole('button', { name: 'Знаю' }).click();
+  return page.evaluate(w => window.LRWords.stem(w.toLowerCase()), w);
+};
+const srvKnown = db => (db.get('set', 'S') || {}).known || [];
+
+test('«Знаю» на одном устройстве — на другом это слово не предлагается', async ({ browser }) => {
+  const db = new FakeDB();
+  const a = await reader(browser, { db });
+  await go(a.page, 'text/chapter-1.xhtml');
+  const before = await sheetWords(a.page);
+  const st = await knowRow(a.page, 0);
+  await expect.poll(() => srvKnown(db)).toContain(st);
+  const b = await reader(browser, { db });
+  await go(b.page, 'text/chapter-1.xhtml');
+  const after = await sheetWords(b.page);
+  expect(after).not.toContain(before[0]);
+  expect(await b.page.evaluate(() => window.__lr.S.known)).toContain(st);
+  expect(a.errors.concat(b.errors)).toEqual([]);
+});
+
+test('«Знаю» на двух устройствах одновременно (одно без сети) — после синхронизации есть обе отметки', async ({ browser }) => {
+  const db = new FakeDB();
+  const a = await reader(browser, { db }), b = await reader(browser, { db });
+  await go(b.page, 'text/chapter-2.xhtml'); await sheetWords(b.page);
+  // сервер общий: связи с ним нет только у этого устройства (книга при этом читается — в тестах нет кэша сайта)
+  const cut = r => r.abort('internetdisconnected');
+  await b.context.route(/\/rest\/v1\//, cut);
+  const sb = await knowRow(b.page, 0); // без связи: копится в очереди
+  await go(a.page, 'text/chapter-1.xhtml'); await sheetWords(a.page);
+  const sa = await knowRow(a.page, 0);
+  await expect.poll(() => srvKnown(db)).toContain(sa);
+  expect(srvKnown(db)).not.toContain(sb);
+  await b.context.unroute(/\/rest\/v1\//, cut);
+  await b.page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect.poll(() => srvKnown(db), { timeout: 15000 }).toEqual(expect.arrayContaining([sa, sb]));
+  await expect.poll(() => b.page.evaluate(() => window.__lr.S.known)).toEqual(expect.arrayContaining([sa, sb]));
+  await a.page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect.poll(() => a.page.evaluate(() => window.__lr.S.known)).toEqual(expect.arrayContaining([sa, sb]));
+  expect(a.errors.concat(b.errors)).toEqual([]);
+});
+
+test('отметки «Знаю», сделанные до синхронизации, уходят на сервер', async ({ browser }) => {
+  const db = new FakeDB();
+  db.put('set', 'S', { level: 'B1', known: ['velvet'] });
+  const a = await reader(browser, { db, seed: { lr_known: ['chandelier', 'mirror'] } });
+  await expect.poll(() => srvKnown(db)).toEqual(expect.arrayContaining(['velvet', 'chandelier', 'mirror']));
+  expect(await a.page.evaluate(() => localStorage.getItem('lr_known'))).toBeNull();
+  expect(a.errors).toEqual([]);
 });
