@@ -7,14 +7,17 @@ const SIZES = [{ width: 375, height: 553 }, { width: 390, height: 664 }, { width
 const T0 = Date.UTC(2026, 10, 20);
 const BOOK = { id: 'cat-jane-austen_pride-and-prejudice', cat: 'jane-austen_pride-and-prejudice', title: 'Pride and Prejudice', author: 'Jane Austen', added: T0, pct: 0, lastRead: T0 + 1, up: true };
 
-// ответ перевода в виде потока, как у сервера: для каждого слова из запроса — «перевод-слово»
-function sse(prompt) {
-  const ws = [...prompt.matchAll(/^\d+\. (\S+) — sentence:/gm)].map(m => m[1]);
-  const text = JSON.stringify({ words: ws.map(w => ({ w, tr: 'перевод-' + w, tc: 'ipa' })) });
+// ответ Gemini в виде потока, как у сервера: отбрасывает первого кандидата (как «слишком лёгкое»),
+// добавляет слово не из списка и дубль — сайт не должен их показать; остальным — «перевод-слово»
+const cands = prompt => [...prompt.matchAll(/^\d+\. (\S+) — sentence:/gm)].map(m => m[1]);
+function sse(prompt, { none = false } = {}) {
+  const ws = none ? [] : cands(prompt).slice(1);
+  const out = ws.length ? [ws[0], 'zzbogus', ws[0], ...ws.slice(1)] : []; // чужое слово и дубль — в начале, до предела в 8 слов
+  const text = JSON.stringify({ words: out.map(w => ({ w, tr: 'перевод-' + w, tc: 'ipa' })) });
   return 'data: ' + JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }) + '\n\n';
 }
 
-async function reader(browser, { size = SIZES[1], s = {}, fail = false, seed = {}, db = new FakeDB() } = {}) {
+async function reader(browser, { size = SIZES[1], s = {}, fail = false, none = false, seed = {}, db = new FakeDB() } = {}) {
   const context = await browser.newContext({ viewport: size, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
   await context.route(/fonts\.(googleapis|gstatic)\.com/, r => r.abort());
   await attach(context, db, { loggedIn: true });
@@ -23,7 +26,7 @@ async function reader(browser, { size = SIZES[1], s = {}, fail = false, seed = {
     if (r.request().method() === 'OPTIONS') return r.fulfill({ status: 200, headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' } });
     const prompt = JSON.parse(r.request().postData() || '{}').prompt || ''; calls.push(prompt);
     if (fail) return r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":{"message":"down"}}', headers: { 'access-control-allow-origin': '*' } });
-    return r.fulfill({ status: 200, contentType: 'text/event-stream', body: sse(prompt), headers: { 'access-control-allow-origin': '*' } });
+    return r.fulfill({ status: 200, contentType: 'text/event-stream', body: sse(prompt, { none }), headers: { 'access-control-allow-origin': '*' } });
   });
   const all = Object.assign({ lr_s: Object.assign({ level: 'B1' }, s), lr_books: [BOOK], lr_words: [], lr_tried: true, lr_themeask: Date.now() }, seed);
   await context.addInitScript(all => { if (localStorage.getItem('__seeded')) return; localStorage.setItem('__seeded', '1'); for (const [k, v] of Object.entries(all)) localStorage.setItem(k, JSON.stringify(v)); }, all);
@@ -37,17 +40,32 @@ async function reader(browser, { size = SIZES[1], s = {}, fail = false, seed = {
 const go = (page, href) => page.evaluate(h => window.__lr.rendition.display(h), href);
 const ls = (page, k) => page.evaluate(k => JSON.parse(localStorage.getItem(k) || 'null'), k);
 const pill = page => page.locator('#chWords');
+const sheetWords = async page => {
+  await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
+  await pill(page).click();
+  await expect(page.locator('#modalBody .cw-it').first().locator('.cw-tr')).toContainText('перевод-');
+  return page.locator('#modalBody .cw-it .cw-w b').allTextContents();
+};
+const knowRow = async (page, i) => {
+  const row = page.locator('#modalBody .cw-it').nth(i);
+  const w = await row.locator('.cw-w b').textContent();
+  await row.getByRole('button', { name: 'Знаю' }).click();
+  return page.evaluate(w => window.LRWords.stem(w.toLowerCase()), w);
+};
 
-test('в начале главы плашка, в шторке слова с переводом; «В словарь», «Знаю», «Добавить все»', async ({ browser }, info) => {
+test('в начале главы плашка, в шторке слова, отобранные Gemini; «В словарь», «Знаю», «Добавить все»', async ({ browser }, info) => {
   const { page, errors, calls } = await reader(browser);
   await go(page, 'text/chapter-1.xhtml');
   await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
-  const n = +(await pill(page).textContent()).match(/· (\d+)/)[1];
-  expect(n).toBeGreaterThan(0); expect(n).toBeLessThanOrEqual(8);
+  await expect(pill(page)).toHaveText('Слова главы'); // сколько слов, станет известно после отбора
   await pill(page).click();
   const items = page.locator('#modalBody .cw-it');
-  await expect(items).toHaveCount(n);
   await expect(items.first().locator('.cw-tr')).toContainText('перевод-');
+  // в шторке ровно то, что вернул Gemini, из кандидатов: без отброшенного первого, без чужого слова и дубля
+  const sent = cands(calls[0]), names = await items.locator('.cw-w b').allTextContents();
+  expect(sent.length).toBeGreaterThan(8); expect(sent.length).toBeLessThanOrEqual(20);
+  expect(names).toEqual(sent.slice(1, 9));
+  const n = names.length;
   const first = await items.first().locator('.cw-w b').textContent();
   expect(await items.first().locator('.cw-s').textContent()).toMatch(new RegExp(first, 'i')); // предложение из главы
   await info.attach('шторка', { body: await page.screenshot(), contentType: 'image/png' });
@@ -72,14 +90,15 @@ test('в начале главы плашка, в шторке слова с п�
   }
   expect(calls).toHaveLength(1); // один запрос на главу
   await page.getByRole('button', { name: 'Читать' }).click();
-  // вернулись в главу — плашки уже нет, перевод не запрашивается снова
+  // вернулись в главу: все слова разобраны (словарь, «Знаю», «Добавить все») — звать незачем
   await go(page, 'text/chapter-2.xhtml'); await go(page, 'text/chapter-1.xhtml');
-  await page.waitForTimeout(600);
+  await page.waitForTimeout(800);
   await expect(pill(page)).not.toHaveClass(/on/);
+  expect(calls.length).toBeLessThanOrEqual(2); // глава 1 снова Gemini не спрашивает
   expect(errors).toEqual([]);
 });
 
-test('следующая глава: слова из словаря и «Знаю» не предлагаются; плашка уходит, когда листаешь дальше', async ({ browser }) => {
+test('следующая глава: добавленные в словарь слова не предлагаются; плашка уходит, когда листаешь дальше', async ({ browser }) => {
   const { page, errors } = await reader(browser);
   await go(page, 'text/chapter-2.xhtml');
   await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
@@ -104,6 +123,66 @@ test('следующая глава: слова из словаря и «Зна�
   expect(errors).toEqual([]);
 });
 
+test('показанные слова не повторяются в следующих главах, даже если их не трогали', async ({ browser }) => {
+  const { page, errors, calls } = await reader(browser);
+  const seen = [];
+  for (const ch of [1, 2, 3]) {
+    await go(page, 'text/chapter-' + ch + '.xhtml');
+    const names = await sheetWords(page);
+    expect(names.filter(w => seen.includes(w)), 'глава ' + ch).toEqual([]);
+    // и кандидаты, ушедшие в Gemini, уже без показанных раньше
+    expect(cands(calls[calls.length - 1]).filter(w => seen.includes(w)), 'кандидаты главы ' + ch).toEqual([]);
+    seen.push(...names);
+    await page.getByRole('button', { name: 'Читать' }).click();
+  }
+  expect(calls).toHaveLength(3);
+  expect(errors).toEqual([]);
+});
+
+test('вернулись в главу или открыли книгу посреди главы — плашка снова есть, слова те же, без нового запроса', async ({ browser }) => {
+  const { page, errors, calls } = await reader(browser);
+  await go(page, 'text/chapter-1.xhtml');
+  const first = await sheetWords(page);
+  // «Знаю» на одном слове — на плашке остальные
+  await knowRow(page, 0);
+  await page.getByRole('button', { name: 'Читать' }).click();
+  await expect(pill(page)).not.toHaveClass(/on/);
+  // листаем внутрь главы, уходим в другую и возвращаемся на середину главы 1
+  await page.evaluate(() => window.__lr.rendition.next());
+  const mid = await page.evaluate(() => window.__lr.rendition.currentLocation().start.cfi);
+  await go(page, 'text/chapter-2.xhtml');
+  await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
+  await go(page, mid);
+  await expect(pill(page)).toHaveText('Слова главы · ' + (first.length - 1), { timeout: 15000 });
+  await pill(page).click();
+  await expect(page.locator('#modalBody .cw-it .cw-w b')).toHaveText(first);
+  await expect(page.locator('#modalBody .cw-it').first()).toHaveClass(/done/);
+  expect(calls).toHaveLength(1);
+  await page.getByRole('button', { name: 'Читать' }).click();
+  // книгу закрыли и открыли снова — плашка на месте
+  await page.evaluate(() => document.querySelector('#rBack').click());
+  await page.locator('#contBox button', { hasText: 'Читать' }).click();
+  await expect(pill(page)).toHaveText('Слова главы · ' + (first.length - 1), { timeout: 30000 });
+  expect(calls).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test('Gemini не нашёл слов, которые стоит учить: спокойное сообщение, глава больше не зовёт', async ({ browser }) => {
+  const { page, errors, calls } = await reader(browser, { none: true });
+  await go(page, 'text/chapter-1.xhtml');
+  await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
+  await pill(page).click();
+  await expect(page.locator('#modalBody .cw-none')).toBeVisible();
+  await expect(page.locator('#modalBody .cw-it')).toHaveCount(0);
+  await expect(page.locator('#modalBody .err')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Читать' }).click();
+  await go(page, 'text/chapter-2.xhtml'); await go(page, 'text/chapter-1.xhtml');
+  await page.waitForTimeout(800);
+  await expect(pill(page)).not.toHaveClass(/on/);
+  expect(calls.filter(c => c === calls[0])).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
 test('настройка «Слова главы: Нет» — плашки нет', async ({ browser }) => {
   const { page, errors, calls } = await reader(browser, { s: { chw: false } });
   await go(page, 'text/chapter-1.xhtml');
@@ -113,14 +192,14 @@ test('настройка «Слова главы: Нет» — плашки не
   expect(errors).toEqual([]);
 });
 
-test('перевод не пришёл: понятное сообщение и «Повторить», чтение не ломается', async ({ browser }) => {
+test('Gemini не ответил: понятное сообщение и «Повторить», чтение не ломается', async ({ browser }) => {
   const { page, errors } = await reader(browser, { fail: true });
   await go(page, 'text/chapter-1.xhtml');
   await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
   await pill(page).click();
-  await expect(page.locator('#modalBody .err')).toContainText('Не удалось перевести');
+  await expect(page.locator('#modalBody .err')).toContainText('Не удалось подобрать слова');
   await expect(page.getByRole('button', { name: 'Повторить' })).toBeVisible();
-  await expect(page.locator('#modalBody .cw-it').first().getByRole('button', { name: 'В словарь' })).toBeDisabled();
+  await expect(page.locator('#modalBody .cw-it')).toHaveCount(0);
   await page.getByRole('button', { name: 'Читать' }).click();
   await page.evaluate(() => window.__lr.rendition.next());
   expect(errors).toEqual([]);
@@ -151,18 +230,6 @@ for (const flow of ['paged', 'scroll']) for (const size of SIZES) test('вёрс
 });
 
 // «Знаю» на всех устройствах: отметки едут в настройках (S.known) и складываются
-const sheetWords = async page => {
-  await expect(pill(page)).toHaveClass(/on/, { timeout: 15000 });
-  await pill(page).click();
-  await expect(page.locator('#modalBody .cw-it').first().locator('.cw-tr')).toContainText('перевод-');
-  return page.locator('#modalBody .cw-it .cw-w b').allTextContents();
-};
-const knowRow = async (page, i) => {
-  const row = page.locator('#modalBody .cw-it').nth(i);
-  const w = await row.locator('.cw-w b').textContent();
-  await row.getByRole('button', { name: 'Знаю' }).click();
-  return page.evaluate(w => window.LRWords.stem(w.toLowerCase()), w);
-};
 const srvKnown = db => (db.get('set', 'S') || {}).known || [];
 
 test('«Знаю» на одном устройстве — на другом это слово не предлагается', async ({ browser }) => {

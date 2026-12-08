@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VER = 50; // как в sw.js (lingua-vNN), видно в профиле
+const VER = 51; // как в sw.js (lingua-vNN), видно в профиле
 
 /* ================= утилиты ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -139,6 +139,7 @@ fixModel();
 const KNOWN_MAX = 5000;
 const mergeKnown = (...lists) => { const out = [...new Set(lists.flatMap(l => Array.isArray(l) ? l : []))]; return out.length > KNOWN_MAX ? out.slice(-KNOWN_MAX) : out; };
 if (localStorage.getItem('lr_known')) { S.known = mergeKnown(S.known, LS.get('lr_known', [])); LS.set('lr_s', S); localStorage.removeItem('lr_known'); } // отметки до синхронизации
+localStorage.removeItem('lr_chwtr'); // старый кэш перевода слов главы: теперь слова и перевод лежат в lr_chwpick
 const saveS = () => { LS.set('lr_s', S); schedule(); };
 let books = LS.get('lr_books', []);
 let words = LS.get('lr_words', []);
@@ -1105,7 +1106,7 @@ async function openBook(b, atCfi) {
   $('#loading').style.display = 'flex'; $('#rTitle').textContent = b.title;
   $('#miniCh').textContent = b.title; $('#miniPct').textContent = ''; $('#bCh').textContent = ''; $('#bPct').textContent = '';
   try { if (rendition) rendition.destroy(); if (book) book.destroy(); } catch (e) {}
-  rendition = null; book = null; spineChars = null; navToc = []; selCfi = null; lastLoc = null; locReady = false;
+  rendition = null; book = null; spineChars = null; navToc = []; selCfi = null; lastLoc = null; locReady = false; chw = null;
   clearTimeout(progT); progT = null;
   const holding = hold = !atCfi && b.cfi ? { pct: b.pct || 0, err: '' } : null;
   let buf; try { buf = await files.get(b.id); } catch (e) {}
@@ -1217,68 +1218,88 @@ function watchChapterEnd() {
 $('#nextCh').onclick = () => { $('#nextCh').classList.remove('on'); next(); };
 
 /* ================= новые слова главы ================= */
-// В начале главы — плашка «Новые слова главы · N»: редкие для уровня читателя слова (chapwords.js),
-// перевод одним запросом, «Знаю» / «В словарь». Плашка показывается один раз на главу.
-// «Знаю» и показанные главы хранятся только на этом устройстве.
-let freqP = null, chw = null; // chw — слова текущей главы: { key, list, tr, err }
+// Плашка «Слова главы» появляется при каждом входе в главу и уходит, когда читатель листает дальше.
+// Кандидаты — редкие для уровня слова главы (chapwords.js); Gemini оставляет из них те, что стоит выучить, и переводит:
+// один запрос на главу. Слова, показанные в других главах этой книги, не повторяются.
+// «Знаю» — в настройках S.known (синхронизируются); показанное по главам (lr_chw) и выбор Gemini (lr_chwpick) — только на устройстве.
+let freqP = null, chw = null; // chw — слова текущей главы: { key, pg, cand, list, tr, err }
 const loadFreq = () => freqP || (freqP = fetch('catalog/freq.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).catch(e => { freqP = null; throw e; }));
 const CHW_MIN_WORDS = 150; // короче — титульные страницы, оглавление: слов не ищем
+const CHW_CAND = 20; // столько кандидатов уходит в Gemini на отбор
 const knownSet = () => new Set(S.known || []);
-function chwSkip() {
+const chwInDict = x => words.some(w => (w.w || '').toLowerCase() === x.w.toLowerCase() && w.bookId === (curBook && curBook.id));
+function chwLeft(cur) { const known = knownSet(); return (cur.list || []).filter(x => !known.has(x.stem) && !chwInDict(x)); }
+function chwSkip(key) {
   const st = window.LRWords.stem, s = knownSet();
   words.forEach(w => { if (!/\s/.test(w.w || '')) s.add(st(String(w.w).toLowerCase())); });
+  // слова, уже показанные в других главах этой книги
+  const shown = LS.get('lr_chw', {}), pre = key.slice(0, key.lastIndexOf('|') + 1);
+  for (const k in shown) if (k !== key && k.startsWith(pre) && shown[k] && Array.isArray(shown[k].s)) shown[k].s.forEach(x => s.add(x));
   return s;
 }
 function hideChw() { $('#chWords').classList.remove('on'); }
 async function checkChapterWords(loc) {
   const pill = $('#chWords');
   if (!loc || !loc.start || S.chw === false || !curBook || !window.LRWords || !LS.get('lr_tried', false)) { hideChw(); return; }
-  const key = curBook.id + '|' + hrefBase(loc.start.href);
-  const atStart = (loc.start.displayed || {}).page <= 1;
-  if (chw && chw.key === key) { if (!atStart) hideChw(); return; } // та же глава: плашка уходит, когда читатель листает дальше
-  hideChw();
-  const shown = LS.get('lr_chw', {}); if (!atStart || shown[key]) return;
-  const bk = book, idx = loc.start.index;
+  const key = curBook.id + '|' + hrefBase(loc.start.href), pg = (loc.start.displayed || {}).page;
+  if (chw && chw.key === key) { if (pg !== chw.pg) hideChw(); return; } // та же глава: плашка уходит, когда читатель листает дальше
+  hideChw(); chw = { key, pg, cand: [], list: null, tr: null, err: null };
+  const cur = chw, bk = book, idx = loc.start.index;
   let text = '';
   try { const c = rendition.getContents().find(x => x.sectionIndex === idx) || rendition.getContents()[0]; text = c ? c.document.body.innerText || c.document.body.textContent : ''; } catch (e) {}
   if (window.LRWords.tokens(text).length < CHW_MIN_WORDS) return;
   let freq; try { freq = await loadFreq(); } catch (e) { return; }
-  if (book !== bk || !lastLoc || hrefBase(lastLoc.start.href) !== hrefBase(loc.start.href)) return;
-  const list = window.LRWords.pick(text, freq, { level: S.level || 'B1', skip: chwSkip() });
-  chw = { key, list, tr: null, err: null };
-  if (!list.length) return;
-  shown[key] = Date.now(); const ks = Object.keys(shown); if (ks.length > 500) ks.sort((a, b) => shown[a] - shown[b]).slice(0, ks.length - 500).forEach(k => delete shown[k]);
-  LS.set('lr_chw', shown);
-  pill.textContent = 'Новые слова главы · ' + list.length; pill.classList.add('on');
+  if (chw !== cur || book !== bk) return; // пока грузился список, читатель ушёл в другую главу
+  const level = S.level || 'B1', saved = LS.get('lr_chwpick', {})[key];
+  if (saved && saved.lv === level && Array.isArray(saved.list)) { cur.list = saved.list; cur.tr = saved.tr || {}; }
+  else cur.cand = window.LRWords.pick(text, freq, { level, skip: chwSkip(key), max: CHW_CAND });
+  const n = cur.list ? chwLeft(cur).length : cur.cand.length;
+  if (!n) return;
+  pill.textContent = 'Слова главы' + (cur.list ? ' · ' + n : ''); pill.classList.add('on');
 }
 $('#chWords').onclick = () => { hideChw(); openChapterWords(); };
-function chwPrompt(list) {
-  return `You help a Russian speaker (English level ${S.level || 'B1'}) learn words before reading a chapter of an English book.
-For each word give the Russian translation that fits its sentence (1–3 words, no explanations) and the IPA transcription of the dictionary form.
-Return JSON only: {"words":[{"w":"<word exactly as given>","tr":"<Russian>","tc":"<IPA>"}]} in the same order.
+function chwPrompt(cand) {
+  const lv = S.level || 'B1';
+  return `You help a Russian speaker (English level ${lv}) prepare to read a chapter of an English book.
+Below are words from the chapter that may be new to this reader. Choose up to ${window.LRWords.MAX} that are really worth learning before reading:
+- skip words a Russian speaker understands without learning: international words and cognates (e.g. hospital, professional, detective, problem);
+- skip words that are too basic for level ${lv};
+- skip proper names;
+- prefer words that matter for understanding the chapter and are useful in modern English.
+If no word is worth learning, return an empty list.
+For each chosen word give the Russian translation that fits its sentence (1–3 words, no explanations) and the IPA transcription of the dictionary form.
+Return JSON only: {"words":[{"w":"<word exactly as given>","tr":"<Russian>","tc":"<IPA>"}]}, the most useful first.
 Words:
-${list.map((x, i) => (i + 1) + '. ' + x.w + ' — sentence: ' + (x.s || '')).join('\n')}`;
+${cand.map((x, i) => (i + 1) + '. ' + x.w + ' — sentence: ' + (x.s || '')).join('\n')}`;
 }
-async function loadChwTr() {
-  const cur = chw; if (!cur || cur.tr || cur.loading) return;
-  const cache = LS.get('lr_chwtr', {});
-  if (cache[cur.key]) { cur.tr = cache[cur.key]; return; }
+// ответ Gemini → слова главы: только из кандидатов, без повторов, не больше MAX
+function chwFromAnswer(cand, r) {
+  if (!r || !Array.isArray(r.words)) throw new Error('Пустой ответ. Попробуйте ещё раз.');
+  const by = new Map(cand.map(x => [x.w.toLowerCase(), x])), list = [], tr = {};
+  for (const a of r.words) {
+    const c = a && a.w && by.get(String(a.w).toLowerCase()), k = c && c.w.toLowerCase();
+    if (!c || tr[k] || !a.tr || list.length >= window.LRWords.MAX) continue;
+    list.push(c); tr[k] = { tr: String(a.tr), tc: String(a.tc || '').replace(/^[/[]+|[/\]]+$/g, '') };
+  }
+  return { list, tr };
+}
+function capObj(o, max) { const ks = Object.keys(o); if (ks.length > max) ks.sort((a, b) => (o[a].t || 0) - (o[b].t || 0)).slice(0, ks.length - max).forEach(k => delete o[k]); return o; }
+async function loadChwPick() {
+  const cur = chw; if (!cur || cur.list || cur.loading) return;
   cur.loading = true; cur.err = null;
   try {
-    const r = await gemini(chwPrompt(cur.list), null, null, null, 30000);
-    const arr = Array.isArray(r && r.words) ? r.words : [];
-    const map = {}; arr.forEach(x => { if (x && x.w && x.tr) map[String(x.w).toLowerCase()] = { tr: String(x.tr), tc: String(x.tc || '').replace(/^[/[]+|[/\]]+$/g, '') }; });
-    if (!Object.keys(map).length) throw new Error('Пустой ответ. Попробуйте ещё раз.');
-    cur.tr = map; cache[cur.key] = map;
-    const ks = Object.keys(cache); if (ks.length > 200) ks.slice(0, ks.length - 200).forEach(k => delete cache[k]);
-    LS.set('lr_chwtr', cache);
+    const { list, tr } = chwFromAnswer(cur.cand, await gemini(chwPrompt(cur.cand), null, null, null, 30000));
+    cur.list = list; cur.tr = tr;
+    const t = Date.now(), lv = S.level || 'B1';
+    LS.set('lr_chwpick', capObj(Object.assign(LS.get('lr_chwpick', {}), { [cur.key]: { t, lv, list, tr } }), 100));
+    LS.set('lr_chw', capObj(Object.assign(LS.get('lr_chw', {}), { [cur.key]: { t, s: list.map(x => x.stem) } }), 500));
   } catch (e) { cur.err = e; if (!e.code && !e.needKey) logErr('chapwords', e); }
   finally { cur.loading = false; }
 }
 async function openChapterWords() {
   if (!chw) return;
   renderChapterWords();
-  if (!chw.tr) { await loadChwTr(); if ($('#modal').classList.contains('open') && $('#modalBody .cw')) renderChapterWords(); }
+  if (!chw.list) { await loadChwPick(); if ($('#modal').classList.contains('open') && $('#modalBody .cw')) renderChapterWords(); }
 }
 function addChwWord(x, t) {
   if (words.some(w => (w.w || '').toLowerCase() === x.w.toLowerCase() && w.bookId === curBook.id)) return;
@@ -1286,17 +1307,15 @@ function addChwWord(x, t) {
 }
 function renderChapterWords() {
   const cur = chw; if (!cur) return;
-  const inDict = x => words.some(w => (w.w || '').toLowerCase() === x.w.toLowerCase() && w.bookId === (curBook && curBook.id));
-  const known = knownSet();
-  const left = cur.list.filter(x => !known.has(x.stem) && !inDict(x));
+  const known = knownSet(), list = cur.list || [], left = chwLeft(cur);
   const after = () => { saveWords(); updBadge(); try { rendition.getContents().forEach(c => underlineSaved(c)); } catch (e) {} renderChapterWords(); };
-  const rows = cur.list.map(x => {
+  const rows = list.map(x => {
     const t = cur.tr && cur.tr[x.w.toLowerCase()];
-    const isKnown = known.has(x.stem), saved = inDict(x);
+    const isKnown = known.has(x.stem), saved = chwInDict(x);
     return h('li', { class: 'cw-it' + (isKnown ? ' done' : '') },
       h('div', { class: 'cw-tx' },
         h('div', { class: 'cw-w' }, h('b', { lang: 'en', text: x.w }), t && t.tc ? h('span', { class: 'muted', text: t.tc }) : null),
-        h('div', { class: 'cw-tr' }, t ? t.tr : cur.loading ? h('span', { class: 'muted' }, h('span', { class: 'spin' }), '  Перевожу…') : cur.err ? '—' : ''),
+        h('div', { class: 'cw-tr' }, t ? t.tr : '—'),
         x.s ? h('div', { class: 'cw-s', lang: 'en' }, markSentence(x.s, x.w, false)) : null),
       h('div', { class: 'cw-acts' },
         isKnown ? h('span', { class: 'cw-st', text: 'Знаю' }) : saved ? h('span', { class: 'cw-st ok' }, ico('check', 16), 'В словаре') : [
@@ -1305,12 +1324,14 @@ function renderChapterWords() {
   });
   const kids = [
     h('div', { class: 'cw' },
-      h('h3', { style: 'margin:0;font-family:var(--serif);font-size:21px', text: 'Новые слова главы' }),
-      h('p', { class: 'muted', style: 'margin:-6px 0 0;font-size:14px', text: (curChapter ? curChapter + ' · ' : '') + 'редкие для уровня ' + (S.level || 'B1') + '. Добавьте незнакомые в словарь — они придут в повторение.' }),
-      cur.err ? h('div', { class: 'err' }, 'Не удалось перевести: ' + cur.err.message, ' ', h('button', { class: 'btn', style: 'margin-top:8px', onclick: async () => { cur.err = null; renderChapterWords(); await loadChwTr(); renderChapterWords(); } }, 'Повторить')) : null,
-      h('ul', { class: 'cw-list' }, rows),
+      h('h3', { style: 'margin:0;font-family:var(--serif);font-size:21px', text: 'Слова главы' }),
+      h('p', { class: 'muted', style: 'margin:-6px 0 0;font-size:14px', text: (curChapter ? curChapter + ' · ' : '') + 'стоит выучить на уровне ' + (S.level || 'B1') + (cur.list && !list.length ? '.' : '. Добавьте незнакомые в словарь — они придут в повторение.') }),
+      cur.err ? h('div', { class: 'err' }, 'Не удалось подобрать слова: ' + cur.err.message, ' ', h('button', { class: 'btn', style: 'margin-top:8px', onclick: async () => { cur.err = null; renderChapterWords(); await loadChwPick(); renderChapterWords(); } }, 'Повторить'))
+        : !cur.list ? h('p', { class: 'muted cw-wait' }, h('span', { class: 'spin' }), '  Подбираю слова…')
+        : !list.length ? h('p', { class: 'muted cw-none', text: 'В этой главе нет слов, которые стоит учить заранее. Приятного чтения!' }) : null,
+      list.length ? h('ul', { class: 'cw-list' }, rows) : null,
       h('div', { class: 'cw-foot' },
-        left.length && cur.tr ? h('button', { class: 'btn primary', onclick: () => { left.forEach(x => { const t = cur.tr[x.w.toLowerCase()]; if (t) addChwWord(x, t); }); after(); toast('Добавлено в словарь'); } }, 'Добавить все · ' + left.length) : null,
+        left.length ? h('button', { class: 'btn primary', onclick: () => { left.forEach(x => { const t = cur.tr[x.w.toLowerCase()]; if (t) addChwWord(x, t); }); after(); toast('Добавлено в словарь'); } }, 'Добавить все · ' + left.length) : null,
         h('button', { class: 'btn', onclick: closeModal }, 'Читать')))];
   if ($('#modal').classList.contains('open') && $('#modalBody .cw')) $('#modalBody').replaceChildren(...kids); else openModal(kids, { tall: true });
 }
